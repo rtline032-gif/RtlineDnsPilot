@@ -69,6 +69,8 @@ public static class ChannelTableOrderTests
                 .SequenceEqual(new[] { config.Profiles[1].Id, config.Profiles[0].Id, config.Profiles[2].Id }),
                 "Freshness boundaries or the stable order of nonworking rows are wrong.");
         });
+        try { await CheckUiAsync(checkPolling: true); report("polling keeps the banner, table, scroll position and selection steady", true, ""); }
+        catch (Exception ex) { report("polling keeps the banner, table, scroll position and selection steady", false, ex.GetBaseException().ToString()); }
         try { await CheckUiAsync(); report("channel rows preserve selection and show the last check even after it ages", true, ""); }
         catch (Exception ex) { report("channel rows preserve selection and show the last check even after it ages", false, ex.GetBaseException().Message); }
     }
@@ -90,7 +92,7 @@ public static class ChannelTableOrderTests
         return stats;
     }
 
-    private static Task CheckUiAsync()
+    private static Task CheckUiAsync(bool checkPolling = false)
     {
         var complete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
@@ -99,12 +101,15 @@ public static class ChannelTableOrderTests
             Directory.CreateDirectory(root);
             try
             {
-                var config = AppConfig.Defaults(); config.MonitoringPaused = true;
+                var config = checkPolling ? Config(32) : AppConfig.Defaults();
+                if (checkPolling)
+                    for (int i = 0; i < config.Profiles.Count; i++) config.Profiles[i].Servers = [$"192.0.2.{i+1}"];
+                config.MonitoringPaused = !checkPolling;
                 config.Profiles[0].Enabled = true;
                 AtomicStore.Write(Path.Combine(root, "ui-config.json"), config);
                 var now = DateTimeOffset.UtcNow;
                 var service = new UiPersistenceTests.FakeService { State = new AppStatus { Config = config, ServiceVersion = AppVersion.Current,
-                    ActiveProfileId = config.Profiles[0].Id, SystemDnsManaged = true,
+                    ActiveProfileId = config.Profiles[0].Id, SystemDnsManaged = !checkPolling, Monitoring = checkPolling,
                     Statistics = [Stats(config, 0, now, 10, true, false), Stats(config, 1, now, 80, true), Stats(config, 2, now, 20, false, true)] } };
                 var backend = new UiBackend(root, service);
                 using var form = new MainForm(backend, new DnsShareClient(), new ApplicationUpdateClient(new NoNetwork()),
@@ -128,6 +133,59 @@ public static class ChannelTableOrderTests
                         DataGridViewRow Row(string id) => grid.Rows.Cast<DataGridViewRow>().Single(r => Equals(r.Tag, id));
                         string[] Order() => grid.Rows.Cast<DataGridViewRow>().Select(r => (string)r.Tag!).ToArray();
                         void Update() => typeof(MainForm).GetMethod("UpdateView", flags)!.Invoke(form, null);
+                        if (checkPolling)
+                        {
+                            form.ClientSize = new Size(1444, 841);
+                            form.ShowUpdateWarning("Достигнут предел в 32 канала. Существующие каналы сохранены.");
+                            grid.Columns["name"]!.MinimumWidth = 900;
+                            var tabs = (TabControl)typeof(MainForm).GetField("_tabs", flags)!.GetValue(form)!;
+                            grid.CurrentCell = grid.Rows[1].Cells["name"];
+                            grid.FirstDisplayedScrollingRowIndex = 5;
+                            grid.HorizontalScrollingOffset = 50;
+                            var top = grid.FirstDisplayedScrollingRowIndex;
+                            var left = grid.HorizontalScrollingOffset;
+                            var selected = grid.CurrentCell;
+                            var y = tabs.Top;
+                            int maxShift = 0, removed = 0, selections = 0, edits = 0;
+                            tabs.LocationChanged += (_, _) => maxShift = Math.Max(maxShift, Math.Abs(tabs.Top - y));
+                            grid.RowsRemoved += (_, e) => removed += e.RowCount;
+                            grid.SelectionChanged += (_, _) => selections++;
+                            grid.CellValueChanged += (_, _) => edits++;
+                            for (int i = 0; i < 3; i++)
+                                await form.PollAsync(() => backend.RefreshAsync());
+                            Require(maxShift == 0 && removed == 0 && selections == 0 && edits == 0 && grid.CurrentCell == selected
+                                && grid.FirstDisplayedScrollingRowIndex == top && grid.HorizontalScrollingOffset == left,
+                                $"3 unchanged polls: shift {maxShift}px, removed {removed} rows, selection events {selections}, cell edits {edits}, scroll ({left},{top}) -> ({grid.HorizontalScrollingOffset},{grid.FirstDisplayedScrollingRowIndex}).");
+
+                            service.State.Statistics[1].Add(new ProbeResult { ProfileId = ids[1], At = now,
+                                MonitoringKey = MonitoringTargets.Key(config), Success = false, Stage = "dns" });
+                            await form.PollAsync(() => backend.RefreshAsync());
+                            Require(maxShift == 0 && removed == 0 && grid.FirstDisplayedScrollingRowIndex == top
+                                && grid.HorizontalScrollingOffset == left && Equals(grid.CurrentCell?.OwningRow?.Tag, ids[2])
+                                && Order()[0] == ids[2] && Row(ids[1]).Cells["result"].Value?.ToString()?.Contains("dns") == true,
+                                "New results moved the viewport, lost the selected profile or left stale cells after ranking changed.");
+                            var failedCell = Row(ids[1]).Cells["service_chatgpt"];
+                            Require(failedCell.Style.ForeColor == Color.FromArgb(160, 32, 27), "Failed service lost its failure color.");
+                            service.State.Statistics[0] = Stats(config, 0, now, 80, true);
+                            service.State.Statistics[1] = Stats(config, 1, now, 20, true);
+                            await form.PollAsync(() => backend.RefreshAsync());
+                            Require(failedCell.Style.ForeColor.IsEmpty && failedCell.Style.SelectionForeColor.IsEmpty
+                                && Order()[0] == ids[1] && Equals(grid.CurrentCell?.OwningRow?.Tag, ids[2]),
+                                "Reusing a row kept the previous channel's red text or lost the selected channel.");
+                            form.Size = form.MinimumSize;
+                            var page = tabs.TabPages[0];
+                            page.ScrollControlIntoView(grid);
+                            var scroll = page.AutoScrollPosition;
+                            await form.PollAsync(() => backend.RefreshAsync());
+                            var gridOrigin = page.PointToClient(grid.PointToScreen(Point.Empty));
+                            Require(grid.DisplayedRowCount(false) > 0 && gridOrigin.X >= 0 && gridOrigin.Y >= 0
+                                && gridOrigin.X + grid.Width <= page.ClientSize.Width
+                                && gridOrigin.Y + grid.ColumnHeadersHeight + grid.Rows[0].Height <= page.ClientSize.Height
+                                && page.AutoScrollPosition == scroll,
+                                $"Cannot reach a complete row at minimum window size, grid {grid.Bounds}, page {page.ClientSize}.");
+                            complete.TrySetResult();
+                            return;
+                        }
                         Require(Order().SequenceEqual(new[] { ids[1], ids[2], ids[0] }), "The UI did not render the table ranking.");
                         Require(Row(ids[0]).DefaultCellStyle.BackColor == Color.FromArgb(220, 235, 253)
                             && Row(ids[0]).Cells["name"].Value!.ToString()!.StartsWith("● ", StringComparison.Ordinal)

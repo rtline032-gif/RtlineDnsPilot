@@ -55,7 +55,12 @@ public sealed class MainForm : Form
     private readonly DataGridView _targetGrid = new();
     private readonly List<MonitoringEndpoint> _additionalTargets = [];
     private readonly Label _targetsHint = new() { Text = "Изменения начнут действовать после «Применить объекты».", AutoSize = true, Dock = DockStyle.Fill, ForeColor = Color.DimGray };
-    private readonly DataGridView _grid = new();
+    private sealed class ChannelGrid : DataGridView
+    {
+        public ChannelGrid() => DoubleBuffered = true;
+    }
+
+    private readonly DataGridView _grid = new ChannelGrid();
     private readonly TextBox _url = new() { Dock = DockStyle.Fill, MaxLength = 2048 };
     private readonly CheckBox _monitorChatGpt = new() { Text = ChatGptProbeCaption, AutoSize = true, Checked = true, Margin = new Padding(0, 4, 24, 4) };
     private readonly CheckBox _monitorGemini = new() { Text = "Gemini", AutoSize = true, Margin = new Padding(0, 4, 24, 4) };
@@ -333,8 +338,11 @@ public sealed class MainForm : Form
 
     private TabPage BuildProfilesPage()
     {
-        var page = new TabPage("Каналы") { Padding = new Padding(10), UseVisualStyleBackColor = true };
+        // Keep the grid reachable when a warning and wrapped buttons use most of the window.
+        var page = new TabPage("Каналы") { Padding = new Padding(10), UseVisualStyleBackColor = true,
+            AutoScroll = true, AutoScrollMinSize = new Size(0, LogicalToDeviceUnits(435)) };
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5 };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -722,6 +730,7 @@ public sealed class MainForm : Form
         bool dnsApplied = status.SystemDnsManaged && !status.DnsRecoveryPending && !_backend.DnsStateUnknown;
         var active = _backend.DnsStateUnknown ? "не подтверждён" : status.Config.Profiles.FirstOrDefault(p => p.Id == status.ActiveProfileId)?.Name ?? "ещё не выбран";
         var adapter = status.Adapters.FirstOrDefault(a => a.Id.Equals(status.Config.AdapterId, StringComparison.OrdinalIgnoreCase))?.Name ?? "не выбран";
+        string description;
         if (_backend.DnsStateUnknown)
         {
             _headline.Text = "Служба не отвечает · состояние DNS не подтверждено";
@@ -729,38 +738,38 @@ public sealed class MainForm : Form
             var retry = _backend.NextServiceRetry is { } nextRetry
                 ? "Новая автоматическая попытка через " + Math.Max(0, (int)Math.Ceiling((nextRetry - DateTimeOffset.UtcNow).TotalSeconds)) + " сек."
                 : "Следующая попытка — при обновлении состояния.";
-            _description.Text = "Последняя успешная связь: " + lastContact + ". " + retry
+            description = "Последняя успешная связь: " + lastContact + ". " + retry
                 + "\r\n«Проверить связь» — повторить запрос сейчас. «Исправить службу» — восстановить её с выключением управления DNS. «Отключить управление» — вернуть исходные DNS."
                 + "\r\nДля последних двух действий приложение запросит разрешение Windows. " + AdministratorHelp;
         }
         else if (status.ServiceConnected && status.DnsRecoveryPending)
         {
             _headline.Text = "Восстановление DNS не завершено";
-            _description.Text = "Нажмите «Восстановить DNS»: программа проверит фактические настройки и при необходимости применит резервный способ Windows. Исходные DNS сохранены; новое управление заблокировано до подтверждённого восстановления.";
+            description = "Нажмите «Восстановить DNS»: программа проверит фактические настройки и при необходимости применит резервный способ Windows. Исходные DNS сохранены; новое управление заблокировано до подтверждённого восстановления.";
         }
         else if (_backend.RecoveryConfirmed)
         {
             _headline.Text = "Управление DNS выключено";
-            _description.Text = "Помощник завершил проверку DNS. Доступен локальный режим наблюдения.";
+            description = "Помощник завершил проверку DNS. Доступен локальный режим наблюдения.";
         }
         else if (status.ServiceConnected && status.VpnStandby)
         {
             _headline.Text = "Pilot ждёт отключения DNS AdGuard VPN";
-            _description.Text = status.Config.MonitoringPaused
+            description = status.Config.MonitoringPaused
                 ? "Проверки на паузе. Для автоматического возврата после VPN нажмите «Продолжить проверки»."
                 : $"Адаптер {adapter}. Проверки каналов приостановлены. После отключения VPN Pilot сам проверит каналы и вернёт управление. Отменить возврат можно кнопкой «Отключить управление».";
         }
         else if (status.ServiceConnected && status.Config.ManagementRequested && !status.SystemDnsManaged)
         {
             _headline.Text = "Pilot ждёт успешной проверки для возврата DNS";
-            _description.Text = status.Config.MonitoringPaused
+            description = status.Config.MonitoringPaused
                 ? "Проверки на паузе. Для автоматического возврата нажмите «Продолжить проверки»."
                 : $"Адаптер {adapter}. Служба повторит проверку автоматически. Отменить возврат можно кнопкой «Отключить управление».";
         }
         else if (status.SystemDnsManaged)
         {
             _headline.Text = status.Monitoring ? "Pilot управляет DNS выбранного адаптера" : "Проверки на паузе · DNS остаётся под управлением";
-            _description.Text = $"Адаптер: {adapter}. Канал: {active}. " + (status.Monitoring
+            description = $"Адаптер: {adapter}. Канал: {active}. " + (status.Monitoring
                 ? "Служба работает в фоне, в том числе при закрытом окне."
                 : "Служба продолжает пересылать DNS через этот канал. Проверки и автоматическое переключение остановлены; нажмите «Продолжить проверки» для возобновления.");
         }
@@ -768,15 +777,18 @@ public sealed class MainForm : Form
         {
             _headline.Text = status.ServiceConnected ? status.Monitoring ? "Служба проверяет каналы · управление DNS выключено" : "Проверки службы на паузе · управление DNS выключено"
                 : status.Monitoring ? "Режим наблюдения · DNS не меняется" : "Проверки на паузе · DNS не меняется";
-            _description.Text = status.ServiceConnected
+            description = status.ServiceConnected
                 ? status.Monitoring ? $"Каналы проверяет фоновая служба. Выбранный для управления адаптер: {adapter}."
                     : "Нажмите «Продолжить проверки» для возобновления работы фоновой службы. Управление DNS выключено."
                 : status.Monitoring ? "RtlineDnsPilot проверяет DNS и доступность HTTPS через каждый канал. Системные сетевые настройки в этом режиме не применяются."
                 : "Автоматические проверки остановлены. Доступны запуск наблюдения и разовая проверка; системные сетевые настройки не применяются.";
         }
-        _description.Text += "\r\nВерсии: программа " + AppVersion.Current + " · служба " + (_backend.ServiceConnected
+        // Assign the entire auto-sized label once. Removing the version line even
+        // briefly moves every other control on each status poll.
+        description += "\r\nВерсии: программа " + AppVersion.Current + " · служба " + (_backend.ServiceConnected
             ? Version.TryParse(status.ServiceVersion,out var serviceVersion) ? serviceVersion.ToString() : "версия неизвестна"
             : _backend.ServiceInstalled ? "версия не подтверждена" : "не установлена");
+        if (_description.Text != description) _description.Text = description;
         var messages = new List<string>();
         if(!string.IsNullOrWhiteSpace(_startupUpdateWarning)) messages.Add(_startupUpdateWarning);
         if (!status.VpnStandby && status.AllUnavailable && status.Config.Profiles.Any(p => p.Enabled)) messages.Add("Все включённые каналы недоступны по последним проверкам. " + (status.Monitoring ? "Проверки продолжаются." : "Проверки сейчас на паузе."));
@@ -788,12 +800,16 @@ public sealed class MainForm : Form
         var selectedId = SelectedProfile()?.Id;
         var selectedColumn = _grid.CurrentCell?.OwningColumn?.Name;
         var firstVisible = _grid.FirstDisplayedScrollingRowIndex;
+        var horizontalOffset = _grid.HorizontalScrollingOffset;
         var now = DateTimeOffset.UtcNow;
-        _grid.Rows.Clear();
         SyncServiceColumns(status.Config);
+        var channels = ChannelTableOrder.Build(status.Config, status.Statistics, now);
+        var targets = MonitoringTargets.Selected(status.Config);
+        if (_grid.RowCount != channels.Count) _grid.RowCount = channels.Count;
         DataGridViewRow? selectedRow = null;
-        foreach (var (profile, statistics) in ChannelTableOrder.Build(status.Config, status.Statistics, now))
+        for (int index = 0; index < channels.Count; index++)
         {
+            var (profile, statistics) = channels[index];
             var last = statistics?.Last;
             var availability = Availability(profile.Enabled, last, status.Config, now);
             var label = availability switch
@@ -805,35 +821,36 @@ public sealed class MainForm : Form
             bool appliedChannel = dnsApplied && profile.Id == status.ActiveProfileId;
             var name = (appliedChannel ? "● " : "") + (profile.Id == status.Config.ManualProfileId && MonitoringTargets.ManualIsActive(status.Config, now) ? "◆ " : "")
                 + (profile.Id == status.Config.PinnedProfileId ? "★ " : "") + profile.Name;
-            var index = _grid.Rows.Add();
             var row = _grid.Rows[index];
-            row.Cells["enabled"].Value = profile.Enabled;
-            row.Cells["name"].Value = name;
-            row.Cells["protocol"].Value = profile.Mode == DnsMode.Doh ? "DoH" : "UDP/TCP";
-            row.Cells["result"].Value = label;
-            row.Cells["dns"].Value = last is null ? "—" : Milliseconds(last.DnsMs);
-            row.Cells["https"].Value = last is null ? "—" : Milliseconds(last.HttpsMs);
-            row.Cells["success"].Value = statistics is { Samples.Count: > 0 } ? statistics.SuccessPercent.ToString("0.0", CultureInfo.CurrentCulture) : "—";
-            row.Cells["p95"].Value = statistics is not null && statistics.Samples.Any(s => s.Success) ? Milliseconds(statistics.P95Ms) : "—";
-            row.Cells["count"].Value = statistics?.Samples.Count.ToString() ?? "0";
             row.Tag = profile.Id;
+            SetValue(row.Cells["enabled"], profile.Enabled);
+            SetValue(row.Cells["name"], name);
+            SetValue(row.Cells["protocol"], profile.Mode == DnsMode.Doh ? "DoH" : "UDP/TCP");
+            SetValue(row.Cells["result"], label);
+            SetValue(row.Cells["dns"], last is null ? "—" : Milliseconds(last.DnsMs));
+            SetValue(row.Cells["https"], last is null ? "—" : Milliseconds(last.HttpsMs));
+            SetValue(row.Cells["success"], statistics is { Samples.Count: > 0 } ? statistics.SuccessPercent.ToString("0.0", CultureInfo.CurrentCulture) : "—");
+            SetValue(row.Cells["p95"], statistics is not null && statistics.Samples.Any(s => s.Success) ? Milliseconds(statistics.P95Ms) : "—");
+            SetValue(row.Cells["count"], statistics?.Samples.Count.ToString() ?? "0");
             var currentDetail = last is null ? "Проверок ещё не было." : $"Последняя проверка: {last.At.ToLocalTime():dd.MM.yyyy HH:mm:ss}\r\n{(availability == ChannelAvailability.Outdated ? "Показан предыдущий замер. Для текущего результата запустите новую проверку.\r\n" : "")}{last.Stage}: {last.Detail}";
             row.Cells["enabled"].ToolTipText = profile.Enabled ? "Нажмите, чтобы выключить канал." : "Нажмите, чтобы включить канал.";
             row.Cells["name"].ToolTipText = profile.Name + "\r\n" + currentDetail + (!string.IsNullOrEmpty(profile.Note) ? "\r\n\r\nПримечание к профилю (не текущая проверка):\r\n" + profile.Note : "");
             row.Cells["result"].ToolTipText = currentDetail;
             row.Cells["count"].ToolTipText = statistics is null ? "Проверок ещё не было." : $"В окне статистики: {statistics.Samples.Count}. Всего проверок: {statistics.TotalChecks}, успешных: {statistics.TotalSuccesses}.";
             ApplyAvailabilityColors(row, availability, appliedChannel);
-            foreach (var target in MonitoringTargets.Selected(status.Config))
+            foreach (var target in targets)
             {
                 var result = MonitoringTargets.Service(last, target.Id);
                 var cell = row.Cells[ServiceColumn(target.Id)];
-                cell.Value = ServiceLabel(profile.Enabled, result, status.Config, now);
+                SetValue(cell, ServiceLabel(profile.Enabled, result, status.Config, now));
                 cell.ToolTipText = ProbeCaption(target) + "\r\n" + target.Url + (result is null ? "\r\nНет измерений для текущего набора объектов." : $"\r\n{result.At.ToLocalTime():dd.MM.yyyy HH:mm:ss}\r\nDNS: {Milliseconds(result.DnsMs)} мс; HTTPS: {Milliseconds(result.HttpsMs)} мс\r\n{result.Stage}: {result.Detail}")
                     + "\r\n" + CountryTooltip(result, status.Config, now, profile.Enabled && availability != ChannelAvailability.Outdated);
-                if (availability == ChannelAvailability.Unavailable && result is { Success: false })
+                // This display position can now hold a different channel.
+                bool failed = availability == ChannelAvailability.Unavailable && result is { Success: false };
+                if (failed || cell.HasStyle)
                 {
-                    cell.Style.ForeColor = Color.FromArgb(160, 32, 27);
-                    cell.Style.SelectionForeColor = Color.FromArgb(139, 26, 22);
+                    cell.Style.ForeColor = failed ? Color.FromArgb(160, 32, 27) : Color.Empty;
+                    cell.Style.SelectionForeColor = failed ? Color.FromArgb(139, 26, 22) : Color.Empty;
                 }
             }
             if (profile.Id == selectedId) selectedRow = row;
@@ -841,12 +858,14 @@ public sealed class MainForm : Form
         selectedRow ??= _grid.Rows.Cast<DataGridViewRow>().FirstOrDefault();
         if (selectedRow is not null)
         {
-            _grid.CurrentCell = selectedRow.Cells[selectedColumn is not null && _grid.Columns.Contains(selectedColumn) ? selectedColumn : "name"];
-            _grid.ClearSelection();
-            selectedRow.Selected = true;
+            var current = selectedRow.Cells[selectedColumn is not null && _grid.Columns.Contains(selectedColumn) ? selectedColumn : "name"];
+            if (_grid.CurrentCell != current) _grid.CurrentCell = current;
+            if (!selectedRow.Selected) selectedRow.Selected = true;
         }
         // A taller recovery banner can temporarily leave no complete row at minimum window height.
-        if (firstVisible >= 0 && firstVisible < _grid.Rows.Count && _grid.DisplayedRowCount(false) > 0) _grid.FirstDisplayedScrollingRowIndex = firstVisible;
+        if (firstVisible >= 0 && firstVisible < _grid.Rows.Count && firstVisible != _grid.FirstDisplayedScrollingRowIndex
+            && _grid.DisplayedRowCount(false) > 0) _grid.FirstDisplayedScrollingRowIndex = firstVisible;
+        if (horizontalOffset != _grid.HorizontalScrollingOffset) _grid.HorizontalScrollingOffset = horizontalOffset;
         var preferred = status.Config.Profiles.FirstOrDefault(p => p.Id == status.Config.PinnedProfileId)?.Name;
         var fixedName = status.Config.Profiles.FirstOrDefault(p => p.Id == status.Config.ManualProfileId)?.Name;
         var selection = fixedName is not null && MonitoringTargets.ManualIsActive(status.Config, now)
@@ -878,6 +897,11 @@ public sealed class MainForm : Form
                 : _backend.LastServiceContact is null ? "Служба ещё не ответила · DNS не подтверждён" : "Последние данные службы · DNS не подтверждён"
             : "Источник: локальный монитор · без прав администратора";
         _tray.Text = status.DnsRecoveryPending ? "RtlineDnsPilot — восстановление DNS не завершено" : status.SystemDnsManaged ? "RtlineDnsPilot — управление DNS включено" : _backend.DnsStateUnknown ? "RtlineDnsPilot — нет связи со службой" : "RtlineDnsPilot — наблюдение за каналами";
+    }
+
+    private static void SetValue(DataGridViewCell cell, object value)
+    {
+        if (!Equals(cell.Value, value)) cell.Value = value;
     }
 
     private static string Milliseconds(double value) => double.IsFinite(value) && value > 0 ? value.ToString("0", CultureInfo.CurrentCulture) : "—";

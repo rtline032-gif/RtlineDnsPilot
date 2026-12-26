@@ -1,4 +1,6 @@
-# RtlineDnsPilot 0.1.33
+# RtlineDnsPilot 0.1.34
+
+Status polls must keep the header at its final height throughout the refresh. Preserve table rows, both scroll offsets, selection by profile ID and the current column when new measurements arrive. Keep the existing working-first ranking and distinguish a genuine change of state or warning from an identical poll.
 
 Recovery after an interrupted network transition must verify ownership, the physical adapter GUID and the final IPv4 and IPv6 state before reporting success. Retry only transient Windows RPC errors on still-owned families. Never silently adopt a local resolver. If the original is unknown, the existing explicit automatic DNS action may offer a second, default-negative emergency confirmation. Require elevated owner checks, a stopped service, a verified single loopback configuration and no conflicting DNS listener, detected VPN proxy or DNS policy. Persist an independent forward-only operation in the existing journal format (version 3). Only another confirmed same-adapter action can continue it. Never replay that snapshot as a restoration target.
 

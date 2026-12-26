@@ -1,6 +1,6 @@
 {
-  "version": "0.1.33",
-  "title": "RtlineDnsPilot 0.1.33 — восстановление DNS и диагностика службы",
-  "notes": "release-notes-0.1.33.md",
+  "version": "0.1.34",
+  "title": "RtlineDnsPilot 0.1.34 — плавное обновление окна",
+  "notes": "release-notes-0.1.34.md",
   "prerelease": true
 }
