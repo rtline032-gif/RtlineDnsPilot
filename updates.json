@@ -1,5 +1,28 @@
 [
   {
+    "tag_name": "v0.1.33",
+    "html_url": "https://github.com/rtline032-gif/RtlineDnsPilot/releases/tag/v0.1.33",
+    "draft": false,
+    "prerelease": true,
+    "published_at": "2026-12-26T07:18:18Z",
+    "assets": [
+      {
+        "name": "RtlineDnsPilot-0.1.33-win-x64.zip",
+        "browser_download_url": "https://github.com/rtline032-gif/RtlineDnsPilot/releases/download/v0.1.33/RtlineDnsPilot-0.1.33-win-x64.zip",
+        "size": 412002,
+        "digest": "sha256:2c362d3212713770ef3cd458f86994571c1588997141b712b338feae1a3350f9",
+        "state": "uploaded"
+      },
+      {
+        "name": "RtlineDnsPilot-0.1.33-win7-x64.zip",
+        "browser_download_url": "https://github.com/rtline032-gif/RtlineDnsPilot/releases/download/v0.1.33/RtlineDnsPilot-0.1.33-win7-x64.zip",
+        "size": 412389,
+        "digest": "sha256:465f55ab60f5c0851954b175ad41a7e1abcebd6dd0ebecdb03839eb22ad55e1a",
+        "state": "uploaded"
+      }
+    ]
+  },
+  {
     "tag_name": "v0.1.31",
     "html_url": "https://github.com/rtline032-gif/RtlineDnsPilot/releases/tag/v0.1.31",
     "draft": false,
