@@ -457,13 +457,24 @@ public sealed class UiBackend : IAsyncDisposable
         return ConfigureAsync(config);
     }
 
-    public async Task ResetAutomaticDnsAsync(string adapterId)
+    public async Task ResetAutomaticDnsAsync(string adapterId,bool emergency=false)
     {
         if(!Guid.TryParse(adapterId,out _)) throw new ArgumentException("Выберите сетевой адаптер.");
         await _gate.WaitAsync();
         try
         {
-            await ServiceClient.ResetAutomaticAsync(adapterId);
+            try
+            {
+                if(emergency) await ServiceClient.EmergencyAutomaticAsync(adapterId);
+                else await ServiceClient.ResetAutomaticAsync(adapterId);
+            }
+            catch
+            {
+                // A failed helper may already have stopped the service or changed a family.
+                RecoveryConfirmed=false;DnsStateUnknown=true;_connected=false;
+                ConnectionError="Состояние DNS после попытки сброса не подтверждено. Проверьте связь со службой и журнал.";
+                throw;
+            }
             RecoveryConfirmed=true;DnsStateUnknown=false;_connected=false;
             _config.ManagementRequested=false;_config.AdapterId=adapterId;
             SaveConfig();

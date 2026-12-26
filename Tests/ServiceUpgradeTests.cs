@@ -131,6 +131,49 @@ public static class ServiceUpgradeTests
             var message = Reject<InvalidDataException>(() => ServiceInstaller.ReadPackage(directory));
             Require(message.Contains("RtlineDnsPilot.dll", StringComparison.Ordinal), "Corrupt managed DLL was not identified.");
         }));
+        Check("rollback streams and verifies statistics larger than 32 MiB before replacing the backup", () => WithPackageFiles((directory, files) =>
+        {
+            string source = Path.Combine(directory, "statistics.json"), destination = Path.Combine(directory, "statistics.pre-rollback.json");
+            File.WriteAllText(destination, "previous");
+            using (var stream = File.Create(source))
+            {
+                stream.WriteByte(0x5b);
+                stream.Position = 33L * 1024 * 1024;
+                stream.WriteByte(0x5d);
+            }
+            bool protectedBeforePublish = false;
+            ServiceInstaller.CopyStatisticsSnapshot(source, destination, temporary =>
+                protectedBeforePublish = File.ReadAllText(destination) == "previous"
+                    && new FileInfo(temporary).Length == new FileInfo(source).Length);
+            using var sha = SHA256.Create();
+            using var original = File.OpenRead(source);
+            using var copy = File.OpenRead(destination);
+            Require(protectedBeforePublish && sha.ComputeHash(original).SequenceEqual(sha.ComputeHash(copy)),
+                "The full large backup was not protected before publication or its contents changed.");
+        }));
+        Check("failed ACL check or corrupt temporary statistics do not replace the previous backup", () => WithPackageFiles((directory, files) =>
+        {
+            string source = Path.Combine(directory, "statistics.json"), destination = Path.Combine(directory, "statistics.pre-rollback.json");
+            File.WriteAllText(source, "source");
+            File.WriteAllText(destination, "previous");
+            Reject<UnauthorizedAccessException>(() => ServiceInstaller.CopyStatisticsSnapshot(source, destination,
+                path => throw new UnauthorizedAccessException("ACL failure")));
+            Reject<IOException>(() => ServiceInstaller.CopyStatisticsSnapshot(source, destination,
+                path => File.WriteAllText(path, "broken")));
+            Require(File.ReadAllText(destination) == "previous" && File.ReadAllText(source) == "source"
+                && !Directory.EnumerateFiles(directory, "*.tmp").Any(), "Failed backup damaged the original, backup or left a temporary file.");
+        }));
+        Check("invalid statistics sizes are rejected before creating a rollback backup", () => WithPackageFiles((directory, files) =>
+        {
+            string source = Path.Combine(directory, "statistics.json"), destination = Path.Combine(directory, "statistics.pre-rollback.json");
+            foreach (long size in new[] { 0L, 256L * 1024 * 1024 + 1 })
+            {
+                using (var stream = File.Create(source)) stream.SetLength(size);
+                Reject<InvalidDataException>(() => ServiceInstaller.CopyStatisticsSnapshot(source, destination,
+                    path => throw new Exception("Unexpected temporary file.")));
+            }
+            Require(!File.Exists(destination), "Bad statistics were published.");
+        }));
         RunRollbackTests(report);
     }
 
@@ -144,6 +187,32 @@ public static class ServiceUpgradeTests
         Dictionary<string,byte[]> oldPackage=RollbackPackage(previous),newPackage=RollbackPackage(current);
         InstallReceipt Receipt(string version,string? snapshotId=null)=>new() {OwnerSid=owner,Version=version,RollbackSnapshotId=snapshotId};
         ServiceRollbackSnapshot Snapshot()=>ServiceInstaller.CreateRollbackSnapshot(Receipt(previous),oldPackage,current,newPackage);
+
+        Check("partial forward update restores verified package, receipt and stopped management",()=>
+        {
+            var state=new ServiceRollbackState(Receipt(previous),oldPackage);
+            var fake=new FakeRollbackPlatform(state){FailFirstWrite=true,ManagementRequested=false};
+            Reject<IOException>(()=>ServiceInstaller.ReplaceStoppedServiceAsync(state,newPackage,
+                ()=>fake.WriteReceipt(Receipt(current)),fake).GetAwaiter().GetResult());
+            Require(fake.Trace.SequenceEqual(new[]{"validate","write-previous","write-current","receipt-current","start","confirm-current"})
+                && fake.CurrentVersion==previous && !fake.ManagementRequested,"Partial install was not compensated");
+        });
+        Check("failed forward receipt and failed compensation report both errors and never start mixed files",()=>
+        {
+            var state=new ServiceRollbackState(Receipt(previous),oldPackage);
+            var fake=new FakeRollbackPlatform(state){FailRecoveryWrite=true};
+            Reject<AggregateException>(()=>ServiceInstaller.ReplaceStoppedServiceAsync(state,newPackage,
+                ()=>throw new IOException("receipt failed"),fake).GetAwaiter().GetResult());
+            Require(!fake.Trace.Contains("start"),"Started a mixed package");
+        });
+        Check("forward update refuses stale approved package before any replacement",()=>
+        {
+            var state=new ServiceRollbackState(Receipt(previous),oldPackage);
+            var fake=new FakeRollbackPlatform(state){CurrentChanged=true};
+            Reject<IOException>(()=>ServiceInstaller.ReplaceStoppedServiceAsync(state,newPackage,
+                ()=>fake.WriteReceipt(Receipt(current)),fake).GetAwaiter().GetResult());
+            Require(fake.Trace.SequenceEqual(new[]{"validate"}),"Stale plan mutated the package");
+        });
 
         Check("service rollback accepts only the immediately replaced package and exact destination contents",()=>
         {

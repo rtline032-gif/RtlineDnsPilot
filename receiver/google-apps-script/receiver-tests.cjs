@@ -157,6 +157,9 @@ test('body length is bounded by UTF8 bytes, malformed JSON/type/path rejected',(
 test('current and historical base configurations reject before Drive through either protocol',()=>{
   const current=JSON.parse(fs.readFileSync(path.join(__dirname,'..','..','profiles.json'),'utf8'));
   const expected=current.map(p=>[p.Mode,p.Servers,p.DnsPort,p.Mode==='Doh'?p.DohUrl:'']).concat([
+    ["Doh",["194.87.196.13","45.151.102.219","2a00:b700:5::3:62","2a12:5940:d4ef::219"],53,"https://dns.dns-ai.ru/dns-query"],
+    ["Udp",["217.144.190.216","109.120.187.249"],53,""],
+    ["Doh",["194.87.196.13"],53,"https://dns.dns-ai.ru/dns-query"],
     ['Doh',['111.88.96.54','111.88.96.55'],53,'https://xbox-dns.ru/dns-query'],
     ['Udp',['111.88.96.54','111.88.96.55'],53,''],
     ['Doh',['181.215.40.49','31.58.216.201'],53,'https://dns.bezmezhau.com/dns-query'],

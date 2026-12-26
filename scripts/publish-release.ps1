@@ -147,14 +147,27 @@ $taskRelease = Invoke-GitHub 'GET' ('repos/' + $taskRepository + '/releases/' + 
 if (-not $taskRelease.draft -or $taskRelease.tag_name -ne $taskTag -or $taskRelease.target_commitish -cne $env:GITHUB_SHA) { throw 'The draft changed before uploaded asset verification.' }
 $taskSumsItem=Get-Item -LiteralPath (Join-Path $taskOutput 'SHA256SUMS.txt')
 $taskExpected = @($taskRecords) + @([pscustomobject]@{name=$taskSumsItem.Name;size=$taskSumsItem.Length;digest=('sha256:'+(Get-FileHash -LiteralPath $taskSumsItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant())})
-if (@($taskRelease.assets).Count -ne $taskExpected.Count) { throw 'Uploaded draft asset count differs.' }
-foreach ($taskExpectedAsset in $taskExpected) {
-    $taskUploaded = @($taskRelease.assets | Where-Object name -eq $taskExpectedAsset.name)
-    if ($taskUploaded.Count -ne 1 -or $taskUploaded[0].size -ne $taskExpectedAsset.size -or $taskUploaded[0].digest -ne $taskExpectedAsset.digest -or $taskUploaded[0].state -ne 'uploaded') { throw ('Uploaded asset verification failed: ' + $taskExpectedAsset.name) }
+function Assert-ReleaseAssets($Release, [switch]$Published) {
+    if (@($Release.assets).Count -ne $taskExpected.Count) { throw 'Release asset count differs.' }
+    foreach ($taskExpectedAsset in $taskExpected) {
+        $taskUploaded = @($Release.assets | Where-Object name -ceq $taskExpectedAsset.name)
+        if ($taskUploaded.Count -ne 1 -or $taskUploaded[0].size -ne $taskExpectedAsset.size -or $taskUploaded[0].digest -cne $taskExpectedAsset.digest -or $taskUploaded[0].state -cne 'uploaded') { throw ('Uploaded asset verification failed: ' + $taskExpectedAsset.name) }
+        if ($Published -and $taskUploaded[0].browser_download_url -cne ("https://github.com/$taskRepository/releases/download/$taskTag/" + $taskExpectedAsset.name)) {
+            throw ('Unexpected published asset URL: ' + $taskExpectedAsset.name)
+        }
+    }
 }
+Assert-ReleaseAssets $taskRelease
 $null=Invoke-GitHub 'PATCH' ('repos/' + $taskRepository + '/releases/' + $taskReleaseId) @{draft=$false;make_latest='false'}
 $taskRelease = Invoke-GitHub 'GET' ('repos/' + $taskRepository + '/releases/' + $taskReleaseId)
-if ($taskRelease.draft -or -not $taskRelease.published_at) { throw 'Release publication was not confirmed.' }
+# Only promote the exact public response that the older clients will consume.
+if ($taskRelease.draft -or -not $taskRelease.published_at -or $taskRelease.id -ne $taskReleaseId -or
+    $taskRelease.tag_name -cne $taskTag -or $taskRelease.target_commitish -cne $env:GITHUB_SHA -or
+    $taskRelease.prerelease -ne [bool]$taskConfig.prerelease -or
+    $taskRelease.html_url -cne "https://github.com/$taskRepository/releases/tag/$taskTag") {
+    throw 'Published release identity or state changed. Update metadata was not modified.'
+}
+Assert-ReleaseAssets $taskRelease -Published
 $taskModernName='RtlineDnsPilot-'+$taskVersionText+'-win-x64.zip'
 $taskLegacyName='RtlineDnsPilot-'+$taskVersionText+'-win7-x64.zip'
 $taskRuntimeAssets = @($taskRelease.assets | Where-Object { $_.name -in @($taskModernName,$taskLegacyName) } | ForEach-Object {

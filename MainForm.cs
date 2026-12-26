@@ -528,6 +528,18 @@ public sealed class MainForm : Form
         var copy = MakeButton("Скопировать журнал");
         copy.Click += (_, _) => { if (_logs.Text.Length > 0) { try { Clipboard.SetText(_logs.Text); } catch (Exception ex) { MessageBox.Show(this, ex.Message, "Буфер обмена"); } } };
         bar.Controls.Add(copy);
+        var diagnosis=MakeButton("Копировать диагностику DNS");
+        diagnosis.Click+=(_,_)=>{
+            try
+            {
+                var text=DnsAudit.Export(AppPaths.ServiceData,AppPaths.LocalData);
+                string warning=DnsAudit.LastWriteError==null?"":"\r\nЧасть событий окна записать не удалось ("+DnsAudit.LastWriteError+").";
+                if(text.Length==0) MessageBox.Show(this,"Доступных записей о действиях с DNS пока нет."+warning,"Диагностика DNS");
+                else { Clipboard.SetText(text); MessageBox.Show(this,"В буфере обмена до 500 последних событий DNS. Адреса и имена запросов не включены."+warning,"Диагностика DNS"); }
+            }
+            catch(Exception) { MessageBox.Show(this,"Не удалось прочитать диагностику или открыть буфер обмена.","Диагностика DNS"); }
+        };
+        bar.Controls.Add(diagnosis);
         bar.Controls.Add(new Label { Text = "Состояния, ошибки и переключения. DNS-имена посещаемых сайтов не записываются.", AutoSize = true, Margin = new Padding(7, 9, 0, 0), ForeColor = Color.DimGray });
         layout.Controls.Add(bar, 0, 0);
         layout.Controls.Add(_logs, 0, 1);
@@ -728,8 +740,22 @@ public sealed class MainForm : Form
         }
         else if (_backend.RecoveryConfirmed)
         {
-            _headline.Text = "Восстановление завершено · управление DNS выключено";
-            _description.Text = "Помощник завершил восстановление из журнала и остановил службу. Доступен локальный режим наблюдения.";
+            _headline.Text = "Управление DNS выключено";
+            _description.Text = "Помощник завершил проверку DNS. Доступен локальный режим наблюдения.";
+        }
+        else if (status.ServiceConnected && status.VpnStandby)
+        {
+            _headline.Text = "Pilot ждёт отключения DNS AdGuard VPN";
+            _description.Text = status.Config.MonitoringPaused
+                ? "Проверки на паузе. Для автоматического возврата после VPN нажмите «Продолжить проверки»."
+                : $"Адаптер {adapter}. Проверки каналов приостановлены. После отключения VPN Pilot сам проверит каналы и вернёт управление. Отменить возврат можно кнопкой «Отключить управление».";
+        }
+        else if (status.ServiceConnected && status.Config.ManagementRequested && !status.SystemDnsManaged)
+        {
+            _headline.Text = "Pilot ждёт успешной проверки для возврата DNS";
+            _description.Text = status.Config.MonitoringPaused
+                ? "Проверки на паузе. Для автоматического возврата нажмите «Продолжить проверки»."
+                : $"Адаптер {adapter}. Служба повторит проверку автоматически. Отменить возврат можно кнопкой «Отключить управление».";
         }
         else if (status.SystemDnsManaged)
         {
@@ -753,7 +779,7 @@ public sealed class MainForm : Form
             : _backend.ServiceInstalled ? "версия не подтверждена" : "не установлена");
         var messages = new List<string>();
         if(!string.IsNullOrWhiteSpace(_startupUpdateWarning)) messages.Add(_startupUpdateWarning);
-        if (status.AllUnavailable && status.Config.Profiles.Any(p => p.Enabled)) messages.Add("Все включённые каналы недоступны по последним проверкам. " + (status.Monitoring ? "Проверки продолжаются." : "Проверки сейчас на паузе."));
+        if (!status.VpnStandby && status.AllUnavailable && status.Config.Profiles.Any(p => p.Enabled)) messages.Add("Все включённые каналы недоступны по последним проверкам. " + (status.Monitoring ? "Проверки продолжаются." : "Проверки сейчас на паузе."));
         if (!string.IsNullOrWhiteSpace(status.Error)) messages.Add(status.Error);
         if (_backend.DnsStateUnknown && !string.IsNullOrWhiteSpace(_backend.ConnectionError)) messages.Add(_backend.ConnectionError);
         if (!string.IsNullOrWhiteSpace(_backend.ConfigurationWarning)) messages.Add(_backend.ConfigurationWarning);
@@ -832,7 +858,9 @@ public sealed class MainForm : Form
         if (!dnsApplied && !status.DnsRecoveryPending)
             channelUse += status.Config.ManagementRequested ? " Применение DNS Pilot ожидается."
                 : " Чтобы применить канал к DNS Windows, нажмите «Включить управление DNS».";
-        _selection.Text = _backend.DnsStateUnknown
+        _selection.Text = status.ServiceConnected && status.VpnStandby
+            ? "До отключения DNS AdGuard VPN в таблице остаются результаты предыдущих проверок. Во время ожидания Pilot пропускает замеры."
+            : _backend.DnsStateUnknown
             ? "Активный канал службы не подтверждён. " + (_backend.ShowingLocalDiagnostics
                 ? "Показаны результаты разовой локальной проверки; системный DNS не менялся."
                 : "Показаны последние данные службы; «Проверить локально» выполнит только разовую проверку.")
@@ -1043,13 +1071,14 @@ public sealed class MainForm : Form
     {
         if (_updatingView) return;
         var status = _backend.Status;
-        foreach (var button in new[] { _probe, _import, _export }) button.Enabled = !_busy;
+        foreach (var button in new[] { _import, _export }) button.Enabled = !_busy;
         _monitor.Enabled = !_busy && !_backend.DnsStateUnknown;
         _monitor.Text = _backend.DnsStateUnknown ? "Проверки службы неизвестны" : status.Monitoring ? "Пауза проверок" : "Продолжить проверки";
         _probe.Text = _backend.DnsStateUnknown ? "Проверить локально" : "Проверить сейчас";
         _reconnect.Visible = _backend.ServiceInstalled && !_backend.ServiceConnected;
         _reconnect.Enabled = !_busy;
-        _enable.Enabled = !_busy && !status.SystemDnsManaged && !status.DnsRecoveryPending && !_backend.DnsStateUnknown;
+        _probe.Enabled = !_busy && (!status.VpnStandby || _backend.DnsStateUnknown);
+        _enable.Enabled = !_busy && !status.VpnStandby && !status.SystemDnsManaged && !status.DnsRecoveryPending && !_backend.DnsStateUnknown;
         _enable.Text = status.SystemDnsManaged && !_backend.DnsStateUnknown ? "✓ Управление DNS включено" : "Включить управление DNS";
         _updateService.Visible = _backend.ServiceUpdateAvailable;
         _updateService.Enabled = !_busy;
@@ -1107,10 +1136,10 @@ public sealed class MainForm : Form
     private void UpdateStateIndicators()
     {
         var status = _backend.Status;
-        _monitoringIndicator.Text = _backend.DnsStateUnknown ? "Проверки: не подтверждены" : status.Monitoring ? "Проверки: включены" : "Проверки: ПАУЗА";
+        _monitoringIndicator.Text = _backend.DnsStateUnknown ? "Проверки: не подтверждены" : status.VpnStandby && status.Monitoring ? "Проверки: пауза из-за VPN" : status.Monitoring ? "Проверки: включены" : "Проверки: ПАУЗА";
         _monitoringIndicator.BackColor = _backend.DnsStateUnknown ? Color.FromArgb(236, 240, 244) : status.Monitoring ? Color.FromArgb(225, 244, 232) : Color.FromArgb(255, 239, 202);
         _monitoringIndicator.ForeColor = _backend.DnsStateUnknown ? Color.FromArgb(83, 98, 113) : status.Monitoring ? Color.FromArgb(28, 99, 57) : Color.FromArgb(119, 80, 12);
-        _dnsIndicator.Text = _backend.DnsStateUnknown ? "DNS: состояние неизвестно" : status.DnsRecoveryPending ? "DNS: нужно восстановление" : status.SystemDnsManaged ? "DNS: управление включено" : "DNS: управление выключено";
+        _dnsIndicator.Text = _backend.DnsStateUnknown ? "DNS: состояние неизвестно" : status.DnsRecoveryPending ? "DNS: нужно восстановление" : status.SystemDnsManaged ? "DNS: управление включено" : status.VpnStandby ? "DNS: ждём отключения VPN" : status.Config.ManagementRequested ? "DNS: ждём возврата" : "DNS: управление выключено";
         _dnsIndicator.BackColor = _backend.DnsStateUnknown || status.DnsRecoveryPending ? Color.FromArgb(253, 232, 228) : status.SystemDnsManaged ? Color.FromArgb(214, 232, 254) : Color.FromArgb(236, 240, 244);
         _dnsIndicator.ForeColor = _backend.DnsStateUnknown || status.DnsRecoveryPending ? Color.FromArgb(137, 46, 34) : status.SystemDnsManaged ? Color.FromArgb(34, 77, 130) : Color.FromArgb(83, 98, 113);
     }
@@ -1320,7 +1349,20 @@ public sealed class MainForm : Form
         var text = AutomaticDnsConfirmation(adapter);
         if (MessageBox.Show(this, text, "Сброс DNS на автоматическое получение", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-        await RunAsync(() => _backend.ResetAutomaticDnsAsync(id), "Автоматическое получение DNS");
+        await RunAsync(async () =>
+        {
+            try { await _backend.ResetAutomaticDnsAsync(id); }
+            catch(UnownedLoopbackException ex)
+            {
+                var prompt=$"На адаптере «{adapter.Name}» нет подтверждённого владельца локального DNS или прерван предыдущий сброс.\r\nGUID: {id}\r\n\r\n" +
+                    "Если вы используете местный DNS или VPN, нажмите «Нет» и проверьте его настройки.\r\n\r\n" +
+                    "Получать DNS от сети для включённых IPv4 и IPv6? Будут заменены только одиночные 127.0.0.1 и ::1. Возврата к этим адресам не будет. Служба останется отключённой.\r\n\r\n"+ex.Message;
+                if(MessageBox.Show(this,prompt,"Аварийное восстановление DNS",MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)
+                    throw new OperationCanceledException("Аварийный сброс отменён. Состояние DNS не подтверждено.");
+                await _backend.ResetAutomaticDnsAsync(id,emergency:true);
+            }
+        }, "Автоматическое получение DNS");
     }
 
     private static string AutomaticDnsConfirmation(AdapterInfo adapter) =>

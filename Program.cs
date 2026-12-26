@@ -5,7 +5,18 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if(args.FirstOrDefault() is not ("--probe" or "--ui-smoke" or "--journal-smoke" or "--settings-smoke" or "--channels-smoke")) DnsAudit.Enable();
         string? Value(string key) { int i=Array.IndexOf(args,key); return i>=0&&i+1<args.Length?args[i+1]:null; }
+        if(args.Length>0 && DnsHelperRequest.Operation(args[0]) is string operation)
+            return RunDnsHelper(args,operation);
+        string? maintenance=args.FirstOrDefault() switch
+        {
+            "--install-service"=>"install-service",
+            "--uninstall-service"=>"uninstall-service",
+            "--rollback-service"=>"rollback-service",
+            _=>null
+        };
+        using var maintenanceLog=maintenance is null?null:DnsAudit.Begin(maintenance);
         try
         {
             if(args.Contains(ApplicationReconnectLauncher.Command))
@@ -24,23 +35,21 @@ internal static class Program
             {
                 if(args.Length != 5 || args[0] != "--rollback-service" || args[1] != "--previous-version" || args[3] != "--owner-sid")
                     throw new ArgumentException("Неверные параметры помощника отката службы.");
+                using var lease=ServiceInstaller.AcquireHelperLease();
                 try { ServiceInstaller.RollbackAsync(args[4], args[2]).GetAwaiter().GetResult(); return 0; }
                 catch(ServiceRollbackNotRequiredException) { return 10; }
             }
             if(args.Contains("--service")) return NativeServiceHost.Run();
-            if(args.Contains("--install-service")) { ServiceInstaller.InstallAsync(Value("--owner-sid")??throw new ArgumentException("Не указан SID пользователя."),forceRestart:args.Contains("--repair-service")).GetAwaiter().GetResult(); return 0; }
-            if(args.Contains("--uninstall-service")) { ServiceInstaller.RestoreAsync(true).GetAwaiter().GetResult(); return 0; }
-            if(args.Contains("--restore-dns"))
+            if(args.Contains("--install-service"))
             {
-                if(!ServiceInstaller.IsAdministrator) { ServiceClient.RecoverAsync().GetAwaiter().GetResult(); return 0; }
-                ServiceInstaller.RestoreAsync(false).GetAwaiter().GetResult(); return 0;
+                string sid=Value("--owner-sid")??throw new ArgumentException("Не указан SID пользователя.");
+                using var lease=ServiceInstaller.AcquireHelperLease(initialize:true);
+                ServiceInstaller.InstallAsync(sid,forceRestart:args.Contains("--repair-service")).GetAwaiter().GetResult(); return 0;
             }
-            if(args.Contains("--automatic-dns"))
+            if(args.Contains("--uninstall-service"))
             {
-                string adapterId=Value("--adapter-id")??throw new ArgumentException("Для автоматического DNS нужен GUID выбранного адаптера.");
-                if(!ServiceInstaller.IsAdministrator) { ServiceClient.ResetAutomaticAsync(adapterId).GetAwaiter().GetResult(); return 0; }
-                ServiceInstaller.ResetAutomaticDnsAsync(adapterId,Value("--owner-sid")??System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value
-                    ??throw new ArgumentException("Не определён пользователь Windows.")).GetAwaiter().GetResult(); return 0;
+                using var lease=ServiceInstaller.AcquireHelperLease();
+                ServiceInstaller.RestoreAsync(true).GetAwaiter().GetResult(); return 0;
             }
             if(args.Contains("--probe")) { RunProbeAsync(Value("--out")??throw new ArgumentException("Для --probe нужен --out path."),Value("--profiles")).GetAwaiter().GetResult(); return 0; }
             ApplicationConfiguration.Initialize();
@@ -87,13 +96,61 @@ internal static class Program
         }
         catch(Exception ex)
         {
-            if(args.Contains("--probe") || args.Contains("--ui-smoke") || args.Contains("--journal-smoke") || args.Contains("--settings-smoke") || args.Contains("--channels-smoke"))
+            if(maintenance is not null)
+            {
+                DnsAudit.Record("helper.complete","failed",ex,exitCode:1);
+                MessageBox.Show(ex.Message+$"\r\nID операции {DnsAudit.CurrentId:D}.","RtlineDnsPilot: операция не завершена",MessageBoxButtons.OK,MessageBoxIcon.Error);
+            }
+            else if(args.Contains("--probe") || args.Contains("--ui-smoke") || args.Contains("--journal-smoke") || args.Contains("--settings-smoke") || args.Contains("--channels-smoke"))
             {
                 var error=Value("--out")??Value("--ui-smoke")??Value("--journal-smoke")??Value("--settings-smoke")??Value("--channels-smoke"); if(error!=null) File.WriteAllText(error+".error.txt",ex.ToString());
             }
-            else if(args.Contains("--service")) NativeServiceHost.Log(ex.ToString());
+            else if(args.Contains("--service")) DnsAudit.Record("service.entry","failed",ex);
             else MessageBox.Show(ex.Message,"RtlineDnsPilot: операция не завершена",MessageBoxButtons.OK,MessageBoxIcon.Error);
             return 1;
+        }
+    }
+    private static int RunDnsHelper(string[] args,string operation)
+    {
+        DnsHelperRequest request;
+        try { request=DnsHelperRequest.Parse(args); }
+        catch(ArgumentException ex)
+        {
+            using var invalid=DnsAudit.Begin(operation);
+            DnsAudit.Record("helper.parse","failed",ex,exitCode:1);
+            MessageBox.Show(ex.Message,"RtlineDnsPilot",MessageBoxButtons.OK,MessageBoxIcon.Error);
+            return 1;
+        }
+        using var scope=DnsAudit.Begin(operation,request.AdapterId,request.Id);
+        try
+        {
+            bool elevated=ServiceInstaller.IsAdministrator;
+            if(!elevated)
+            {
+                if(request.Id is not null) throw new UnauthorizedAccessException("Windows не предоставила запрошенные права.");
+                var launch=request.AdapterId is null?ServiceClient.RecoverAsync():ServiceClient.ResetAutomaticAsync(request.AdapterId);
+                launch.GetAwaiter().GetResult();
+                return 0;
+            }
+            using var lease=ServiceInstaller.AcquireHelperLease(initialize:request.AdapterId is not null);
+            DnsAudit.Record("helper.start","ok");
+            if(request.AdapterId is null) ServiceInstaller.RestoreAsync(false).GetAwaiter().GetResult();
+            else
+            {
+                using var identity=System.Security.Principal.WindowsIdentity.GetCurrent();
+                var owner=request.OwnerSid??identity.User?.Value??throw new ArgumentException("Не определён пользователь Windows.");
+                ServiceInstaller.ResetAutomaticDnsAsync(request.AdapterId,owner,request.Emergency).GetAwaiter().GetResult();
+            }
+            DnsAudit.Record("helper.complete","ok",exitCode:0);
+            return 0;
+        }
+        catch(Exception ex)
+        {
+            int code=HelperDiagnostics.FailureCode(ex);
+            DnsAudit.Record("helper.complete","failed",ex,exitCode:code);
+            // The GUI presents the typed result once. Direct command-line users have no waiting GUI.
+            if(request.Id is null) MessageBox.Show(ex.Message+$"\r\nID операции {DnsAudit.CurrentId:D}.","RtlineDnsPilot: операция не завершена",MessageBoxButtons.OK,MessageBoxIcon.Error);
+            return code;
         }
     }
     private static async Task RunProbeAsync(string output,string? profilesFile)

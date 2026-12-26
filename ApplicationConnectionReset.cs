@@ -214,12 +214,18 @@ internal sealed class NativeApplicationReconnectPlatform : IApplicationReconnect
         return owner;
     }
 
-    public IReadOnlyList<ApplicationReconnectTcpConnection> ReadTcpTable(AddressFamily family)
+    public IReadOnlyList<ApplicationReconnectTcpConnection> ReadTcpTable(AddressFamily family) =>
+        ReadTable(family, OwnerPidAll);
+
+    internal static IReadOnlyList<ApplicationReconnectTcpConnection> ReadIPv4Listeners() =>
+        ReadTable(AddressFamily.InterNetwork, 3 /* TCP_TABLE_OWNER_PID_LISTENER */);
+
+    private static IReadOnlyList<ApplicationReconnectTcpConnection> ReadTable(AddressFamily family, uint tableClass)
     {
         uint nativeFamily = family switch { AddressFamily.InterNetwork => 2, AddressFamily.InterNetworkV6 => 23,
             _ => throw new ArgumentException("Поддерживаются только IPv4 и IPv6.", nameof(family)) };
         uint requested = 0;
-        uint error = GetExtendedTcpTable(IntPtr.Zero, ref requested, false, nativeFamily, OwnerPidAll, 0);
+        uint error = GetExtendedTcpTable(IntPtr.Zero, ref requested, false, nativeFamily, tableClass, 0);
         if (error != ErrorInsufficientBuffer) throw new Win32Exception(checked((int)error), "Не удалось получить размер таблицы TCP.");
         for (int attempt = 0; attempt < MaximumTableAttempts; attempt++)
         {
@@ -229,7 +235,7 @@ internal sealed class NativeApplicationReconnectPlatform : IApplicationReconnect
             try
             {
                 uint used = requested;
-                error = GetExtendedTcpTable(buffer, ref used, false, nativeFamily, OwnerPidAll, 0);
+                error = GetExtendedTcpTable(buffer, ref used, false, nativeFamily, tableClass, 0);
                 if (error == ErrorInsufficientBuffer) { requested = used; continue; }
                 if (error != 0) throw new Win32Exception(checked((int)error), "Не удалось прочитать таблицу TCP.");
                 if (used > allocated) throw new IOException("Windows вернула некорректный размер таблицы TCP.");

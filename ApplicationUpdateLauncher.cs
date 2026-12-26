@@ -33,7 +33,7 @@ internal sealed partial class ApplicationUpdateLauncher
         "RtlineDnsPilot.exe", "RtlineDnsPilot.dll", "RtlineDnsPilot.deps.json", "RtlineDnsPilot.runtimeconfig.json",
         "profiles.json", "CHANNELS.txt", "README.txt", "LICENSE", "PRIVACY.md", "CODE_SIGNING.md", "SHA256SUMS.txt"
     ], StringComparer.OrdinalIgnoreCase);
-    private static readonly string[] NonGuiModes = ["--service", "--install-service", "--uninstall-service", "--restore-dns", "--automatic-dns", "--probe",
+    private static readonly string[] NonGuiModes = ["--service", "--install-service", "--uninstall-service", "--restore-dns", "--automatic-dns", "--emergency-automatic-dns", "--probe",
         "--ui-smoke", "--journal-smoke", "--settings-smoke", "--channels-smoke", "--complete-application-update", "--complete-application-rollback", "--rollback-service", "--skip-update-route"];
     private readonly string _root;
     private readonly IApplicationUpdateHost _host;

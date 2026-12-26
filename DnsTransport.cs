@@ -248,7 +248,7 @@ public sealed class DnsTransport : IDisposable
                     }
                     catch (Exception ex) when (ex is SocketException or OperationCanceledException)
                     {
-                        trace?.Failed(ex);
+                        trace?.Failed(ex,socketOnly:true);
                         socket.Dispose(); if (token.IsCancellationRequested) throw;
                         last = new IOException("TCP-подключение: " + DescribeFailure(ex), ex);
                     }

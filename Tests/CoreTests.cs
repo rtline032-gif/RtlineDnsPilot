@@ -30,7 +30,7 @@ public static class CoreTests
         if(args.Contains("--monitoring-only")) { await MonitoringTests.RunAsync(Report); return failures==0?0:1; }
         if(args.Contains("--probe-cadence-only")) { await ProbeCadenceTests.RunAsync(Report); return failures==0?0:1; }
         if(args.Contains("--manual-only")) { await ManualSelectionTests.RunAsync(Report); return failures==0?0:1; }
-        if(args.Contains("--automatic-dns-only")) { await AutomaticDnsTests.RunAsync(Report); return failures==0?0:1; }
+        if(args.Contains("--automatic-dns-only")) { HelperDiagnosticsTests.Run(Report); await AutomaticDnsTests.RunAsync(Report); return failures==0?0:1; }
         if(args.Contains("--monitoring-control-only")) { await MonitoringControlTests.RunAsync(Report); return failures==0?0:1; }
         if(args.Contains("--connection-only")) { await ServiceConnectionTests.RunAsync(Report); return failures==0?0:1; }
         if(args.Contains("--rpc-projection-only")) { RpcProjectionTests.Run(Report); return failures==0?0:1; }
@@ -69,6 +69,7 @@ public static class CoreTests
         await ProbeCadenceTests.RunAsync(Report);
         await ManualSelectionTests.RunAsync(Report);
         await AutomaticDnsTests.RunAsync(Report);
+        HelperDiagnosticsTests.Run(Report);
         BrandingUpgradeTests.Run(Report);
         await MonitoringControlTests.RunAsync(Report);
         await ServiceConnectionTests.RunAsync(Report);

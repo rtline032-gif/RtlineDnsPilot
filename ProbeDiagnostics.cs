@@ -104,7 +104,8 @@ public sealed class ProbeDiagnostics
         foreach (var attempt in data.Attempts)
         {
             text.Append(attempt.Family).Append(" · ").Append(attempt.Address);
-            if (attempt.TcpAttempts > 1) text.Append(" · TCP-попыток: ").Append(attempt.TcpAttempts);
+            if (attempt.TcpAttempts > 1) text.Append(" · TCP-попыток: ").Append(attempt.TcpAttempts)
+                .Append(" · показан самый дальний подтверждённый этап запроса к этому IP");
             text.AppendLine();
             Phase("TCP", attempt.Tcp); Phase("TLS", attempt.Tls); Phase("HTTP-заголовки", attempt.Http);
             if (attempt.HttpStatus is { } code) text.Append("Ответ: HTTP ").Append(code).Append(" · версия ").AppendLine(attempt.HttpVersion ?? "не определена");
@@ -151,6 +152,9 @@ internal sealed class ProbeAttemptTrace
         {
             if (_finished) return;
             Data.TcpAttempts++;
+            // SocketsHttpHandler can open an additional connection for one
+            // request. Its callbacks must not erase the verified HTTP stream.
+            if (_phase=="http") return;
             Data.Tcp = new() { State = "running" }; Data.Tls = new(); Data.Http = new();
             Data.Outcome = "running"; _phase = "tcp"; _phaseStarted = _clock.Elapsed.TotalMilliseconds;
         }
@@ -159,7 +163,7 @@ internal sealed class ProbeAttemptTrace
     {
         lock (_gate)
         {
-            if (_finished) return;
+            if (_finished || _phase=="http") return;
             double now = _clock.Elapsed.TotalMilliseconds;
             Data.Tcp.State = "success"; Data.Tcp.ElapsedMs = Math.Max(0, now - _phaseStarted);
             Data.Tls.State = "running"; _phase = "tls"; _phaseStarted = now;
@@ -169,7 +173,7 @@ internal sealed class ProbeAttemptTrace
     {
         lock (_gate)
         {
-            if (_finished) return;
+            if (_finished || _phase=="http") return;
             double now = _clock.Elapsed.TotalMilliseconds;
             Data.Tls.State = "success"; Data.Tls.ElapsedMs = Math.Max(0, now - _phaseStarted);
             Data.Http.State = "running"; Data.HttpVersion = version.ToString(); _phase = "http"; _phaseStarted = now;
@@ -187,11 +191,11 @@ internal sealed class ProbeAttemptTrace
             Data.Http.Detail = "Получены заголовки ответа."; Data.Outcome = "http-response"; _finished = true;
         }
     }
-    internal void Failed(Exception error)
+    internal void Failed(Exception error,bool socketOnly=false)
     {
         lock (_gate)
         {
-            if (_finished) return;
+            if (_finished || (socketOnly && _phase=="http")) return;
             string state = IsTimeout(error) ? "timeout" : "error";
             string detail = ProbeDiagnostics.Clip(DnsTransport.DescribeFailure(error), 256);
             ProbePhaseDiagnostic? phase = _phase switch { "tcp" => Data.Tcp, "tls" => Data.Tls, "http" => Data.Http, _ => null };

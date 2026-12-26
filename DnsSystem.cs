@@ -53,7 +53,9 @@ internal sealed class DnsCommandStillRunningException(string message) : IOExcept
     public required long StartUtcTicks { get; init; }
 }
 
-public sealed class DnsSessionManager
+internal sealed class UnownedLoopbackException(string message) : InvalidOperationException(message);
+
+public sealed partial class DnsSessionManager
 {
     private readonly string journalPath;
     private readonly IDnsBackend backend;
@@ -70,6 +72,7 @@ public sealed class DnsSessionManager
         this.protectFile = protectFile;
     }
     public bool Managed => managed;
+    internal AdapterDnsSnapshot? ManagedOriginal { get; private set; }
     public bool HasJournal => File.Exists(journalPath) || File.Exists(journalPath + ".bak");
 
     // The service calls this only after its relay is listening and an upstream is healthy.
@@ -79,8 +82,12 @@ public sealed class DnsSessionManager
     // changing IP assignment, routing or protocol bindings. This is not Restore.
     public Task ResetAutomaticAsync(string adapterId) => ChangeAsync(adapterId, DnsOperation.Automatic);
 
-    private async Task ChangeAsync(string adapterId, DnsOperation operation)
+    internal Task ResumeAsync(string adapterId, AdapterDnsSnapshot? previous, string? expectedKey) =>
+        ChangeAsync(adapterId, DnsOperation.Relay, previous, expectedKey);
+
+    private async Task ChangeAsync(string adapterId, DnsOperation operation, AdapterDnsSnapshot? previous = null, string? expectedKey = null)
     {
+        using var op=DnsAudit.Join(operation==DnsOperation.Relay?"enable":"automatic",adapterId);
         await gate.WaitAsync();
         try
         {
@@ -90,12 +97,23 @@ public sealed class DnsSessionManager
             if (managed || requiresJournal || HasJournal)
                 throw new InvalidOperationException("Сначала восстановите исходный DNS: активен или не завершён предыдущий журнал.");
             var original = await ReadValidatedAsync(id.ToString("D"));
+            DnsAudit.Record("snapshot","before",state:original);
+            // Compare settings inside the same transaction that will journal them.
+            // DHCP leases may change while Windows owns the adapter.
+            if ((expectedKey!=null && (!original.Up || expectedKey!=DnsState.ConfigurationKey(original))) ||
+                previous != null && (!original.Up || Guid.Parse(previous.AdapterId) != id
+                || !DnsState.SameConfiguration(original.IPv4, previous.IPv4)
+                || !DnsState.SameConfiguration(original.IPv6, previous.IPv6)))
+            {
+                DnsAudit.Record("resume","blocked",state:original,reason:original.Up?"external-change":"adapter-down");
+                throw new InvalidOperationException("Адаптер недоступен или его DNS изменился во время ожидания. Новые настройки сохранены. Для смены DNS отключите управление и включите его снова.");
+            }
             if (operation == DnsOperation.Relay && !original.IPv4.Enabled) throw new InvalidOperationException("Для локального посредника требуется включённый IPv4. Привязки протоколов не изменены.");
             if (!original.IPv4.Enabled && !original.IPv6.Enabled) throw new InvalidOperationException("На адаптере нет включённого IPv4 или IPv6. Привязки протоколов не изменены.");
             foreach (var family in new[] { original.IPv4, original.IPv6 }.Where(x => x.Enabled))
             {
-                if (family.Servers.Concat(family.EffectiveServers).Any(x => IPAddress.IsLoopback(IPAddress.Parse(x))))
-                    throw new InvalidOperationException("На адаптере уже указан DNS loopback, но нет действующего журнала владения. Автоматическое изменение заблокировано.");
+                if (family.Servers.Concat(family.EffectiveServers).Any(DnsState.IsLocal))
+                    throw Unowned();
                 if (!DnsState.Verified(original, family))
                     throw new InvalidOperationException("Настроенные и действующие DNS различаются; безопасный исходный снимок не подтверждён.");
             }
@@ -120,11 +138,18 @@ public sealed class DnsSessionManager
                     if (DnsState.SameConfiguration(DnsState.Family(before, family), desired)) continue;
                     SetTouched(journal, family, true);
                     Save(journal); // Write-ahead, including a command that throws after changing DNS.
+                    DnsAudit.Record("apply","before",state:before,family:family);
                     await backend.ApplyAsync(original.AdapterId, DnsState.Family(before, family), desired);
                     var after = await ReadValidatedAsync(original.AdapterId);
+                    DnsAudit.Record("apply","after",state:after,family:family);
                     if (!DnsState.Verified(after, desired)) throw new IOException("Windows не подтвердила применение DNS " + family + ".");
                 }
-                if (operation == DnsOperation.Relay) managed = true;
+                var final=await ReadValidatedAsync(original.AdapterId);
+                foreach(var f in new[]{original.IPv4,original.IPv6}.Where(x=>x.Enabled))
+                    if(!DnsState.Verified(final,Target(operation,f.Family)))
+                        throw new IOException("Во время применения изменился DNS "+f.Family+". Проверьте конфигурацию адаптера.");
+                DnsAudit.Record("apply","verified",state:final);
+                if (operation == DnsOperation.Relay) { ManagedOriginal = original; managed = true; }
                 else
                 {
                     // Commit the explicit DHCP goal. A complete reset must not be
@@ -135,6 +160,7 @@ public sealed class DnsSessionManager
             }
             catch (Exception activationError)
             {
+                DnsAudit.Record("activation","failed",activationError);
                 managed = false;
                 if (activationError is DnsCommandStillRunningException running)
                 {
@@ -153,16 +179,46 @@ public sealed class DnsSessionManager
                 throw;
             }
         }
+        catch(Exception ex) { DnsAudit.Record("change","failed",ex); throw; }
         finally { gate.Release(); }
     }
 
     public async Task RestoreAsync()
     {
+        await RestoreWithTransientRetryAsync();
+    }
+
+    // Retry an isolated, transient RPC failure only. Each retry reopens the durable
+    // ownership journal and revalidates the adapter and still-touched families.
+    // Conflicts, unowned DNS, a running writer, access errors and corrupt state never retry.
+    internal async Task RestoreWithTransientRetryAsync(Action<int>? retrying = null)
+    {
+        using var operation=DnsAudit.Join("restore");
         await gate.WaitAsync();
-        try { await RestoreCoreAsync(); }
+        try
+        {
+            for (int attempt=0;;attempt++)
+            {
+                try { await RestoreCoreAsync(); return; }
+                catch (Exception ex) when (attempt<2 && IsTransientRpcFailure(ex))
+                {
+                    DnsAudit.Record("restore","retry",ex,attempt:attempt+1,reason:"temporary-rpc");
+                    try { retrying?.Invoke(attempt+1); } catch { /* diagnostic failure does not block restoration */ }
+                    await Task.Delay(attempt==0 ? 250 : 1000);
+                }
+            }
+        }
+        catch(Exception ex) { DnsAudit.Record("restore","failed",ex); throw; }
         finally { gate.Release(); }
     }
 
+    internal static bool IsTransientRpcFailure(Exception ex) => ex switch
+    {
+        AggregateException aggregate => aggregate.InnerExceptions.Count>0 && aggregate.InnerExceptions.All(IsTransientRpcFailure),
+        Win32Exception native => native.NativeErrorCode is 1722 or 1726 or 1727,
+        IOException wrapper when wrapper.GetType()==typeof(IOException) && wrapper.InnerException!=null => IsTransientRpcFailure(wrapper.InnerException),
+        _ => false
+    };
     // The elevated installer calls this only after the owned service has stopped.
     // Archive the original before releasing a confirmed DNS configuration.
     internal async Task RestoreForServiceUpdateAsync(bool preserveManualDns = false)
@@ -184,6 +240,43 @@ public sealed class DnsSessionManager
             return;
         }
         requiresJournal = true;
+        var journal=LoadJournal();
+        var original=journal.Original!;
+        DnsAudit.Record("journal","loaded",adapterId:original.AdapterId,reason:journal.Operation.ToString());
+        if (automaticResetAdapterId is not null && Guid.Parse(original.AdapterId) != Guid.Parse(automaticResetAdapterId))
+            throw new InvalidOperationException("Незавершённый журнал относится к другому адаптеру. Его DNS и исходные настройки сохранены.");
+        if(journal.Finished) { await RetireFinishedAsync(journal); return; }
+        if(journal.Operation==DnsOperation.EmergencyAutomatic)
+        {
+            throw new UnownedLoopbackException("Не завершён аварийный сброс. Подключите сеть и повторите «DNS автоматически (DHCP)» для того же адаптера. Возврат на неизвестный локальный DNS запрещён.");
+        }
+        managed = false;
+        CheckPendingWriter(journal);
+        await RestoreOwnedAsync(journal,automaticResetAdapterId,preserveAutomaticForUpdate,preserveManualDns);
+    }
+
+    // A crash can leave a committed primary before its final deletion. It is
+    // evidence of past work, never authority to write the adapter again.
+    private async Task RetireFinishedAsync(DnsJournal journal)
+    {
+        var current=await ReadValidatedAsync(journal.Original!.AdapterId);
+        bool orphan=HasLocalDns(current);
+        DnsAudit.Record("journal.committed",orphan?"conflict":"read",state:current);
+        if(orphan) ArchiveOriginal(journal);
+        DeleteCompletedJournal();
+        if(orphan) throw Unowned();
+        if(journal.Operation==DnsOperation.EmergencyAutomatic)
+        {
+            var enabled=new[]{current.IPv4,current.IPv6}.Where(f=>f.Enabled).ToArray();
+            if(enabled.Any(f=>f.Source!=DnsSource.Dhcp))
+                throw new EmergencyDnsBlockedException("После завершения сброса DNS изменился. Текущая настройка сохранена.");
+            if(!current.Up || !enabled.Any(f=>f.EffectiveServers.Length!=0))
+                throw new NoDnsLeaseException("Сеть пока не выдала DNS. Проверьте подключение.");
+        }
+    }
+
+    private DnsJournal LoadJournal()
+    {
         // Never recover a stale backup over a missing or malformed primary journal.
         if (!File.Exists(journalPath)) throw new InvalidDataException("Основной журнал DNS отсутствует; резервная копия сохранена для ручной проверки.");
         if (new FileInfo(journalPath).Length > 128 * 1024) throw new InvalidDataException("Недопустимый размер журнала DNS; изменения заблокированы.");
@@ -195,10 +288,11 @@ public sealed class DnsSessionManager
         }
         catch (Exception e) when (e is not UnauthorizedAccessException)
         { throw new InvalidDataException("Журнал DNS повреждён или имеет неподдерживаемый формат. Он сохранён, сеть не изменена.", e); }
-        var original = journal.Original!;
-        if (automaticResetAdapterId is not null && Guid.Parse(original.AdapterId) != Guid.Parse(automaticResetAdapterId))
-            throw new InvalidOperationException("Незавершённый журнал относится к другому адаптеру. Его DNS и исходные настройки сохранены.");
-        managed = false;
+        return journal;
+    }
+
+    private void CheckPendingWriter(DnsJournal journal)
+    {
         if (journal.PendingWriterPid is int pendingPid && journal.PendingWriterStartUtcTicks is long pendingStart)
         {
             try
@@ -212,13 +306,19 @@ public sealed class DnsSessionManager
             journal.PendingWriterPid = null; journal.PendingWriterStartUtcTicks = null;
             Save(journal);
         }
-        if (journal.Finished) { DeleteCompletedJournal(); return; }
+    }
+
+    private async Task RestoreOwnedAsync(DnsJournal journal,string? automaticResetAdapterId,bool preserveAutomaticForUpdate,bool preserveManualDns)
+    {
+        var original=journal.Original!;
         var failures = new List<Exception>();
+        var targets = new List<DnsFamilySnapshot>(2);
         foreach (var family in new[] { DnsFamily.IPv6, DnsFamily.IPv4 }.Where(x => Touched(journal, x)))
         {
             try
             {
                 var current = await ReadValidatedAsync(original.AdapterId);
+                DnsAudit.Record("restore","before",state:current,family:family);
                 var saved = DnsState.Family(original, family);
                 var configured = DnsState.Family(current, family);
                 bool restorationStarted = RestorationStarted(journal, family);
@@ -254,19 +354,34 @@ public sealed class DnsSessionManager
                         await RestoreFamilyAsync(journal, current, saved);
                     }
                 }
+                var confirmed=await ReadValidatedAsync(original.AdapterId);
+                if(!DnsState.Verified(confirmed,retained??saved))
+                    throw new IOException("DNS "+family+" изменился до завершения восстановления. Журнал сохранён.");
+                DnsAudit.Record("restore","verified",state:confirmed,family:family,reason:retained==null?"original":"retain-external");
+                targets.Add(retained??saved);
                 SetTouched(journal, family, false);
                 Save(journal);
             }
             catch (DnsCommandStillRunningException ex)
             { SavePendingWriter(journal, ex); throw; }
             catch (Exception ex)
-            { failures.Add(new IOException(family + ": " + ex.Message, ex)); }
+            { DnsAudit.Record("restore.family","failed",ex,original.AdapterId,family:family); failures.Add(new IOException(family + ": " + ex.Message, ex)); }
         }
         if (failures.Count != 0)
             throw new AggregateException("DNS восстановлен не полностью. Для оставшихся семейств сохранены исходные настройки; «Восстановить DNS» повторит проверку и резервный способ Windows.", failures);
+        // A later family write (or a concurrent network change) can invalidate a
+        // previously verified family. Never re-acquire ownership of that setting.
+        var final=await ReadValidatedAsync(original.AdapterId);
+        bool orphan=HasLocalDns(final);
+        bool changed=orphan || targets.Any(target=>!DnsState.Verified(final,target));
+        DnsAudit.Record("restore.final",changed?"conflict":"verified",state:final,
+            reason:orphan?"orphan-loopback":changed?"external-change":"confirmed");
+        if(changed) ArchiveOriginal(journal);
         journal.Finished = true;
         Save(journal);
         DeleteCompletedJournal();
+        if(orphan) throw Unowned();
+        if(changed) throw new InvalidOperationException("DNS изменился после восстановления. Новая настройка сохранена, исходный снимок помещён в архив.");
     }
 
     private void ArchiveOriginal(DnsJournal journal)
@@ -297,11 +412,13 @@ public sealed class DnsSessionManager
         if (primaryError is DnsCommandStillRunningException) throw primaryError;
         // A process timeout does not prove that Windows failed to commit the change.
         current = await ReadValidatedAsync(id);
+        DnsAudit.Record("restore.primary","after",state:current,family:desired.Family);
         if (DnsState.Verified(current, desired)) return;
         var beforeFallback = DnsState.Family(current, desired.Family);
         RequireRestorable(beforeFallback, desired, journal.Operation, restorationStarted: true);
         if (backend is not IDnsRecoveryBackend recovery) throw primaryError;
         Exception? fallbackError = null;
+        DnsAudit.Record("restore.fallback","before",primaryError,state:current,family:desired.Family);
         try { await recovery.ApplyRecoveryAsync(id, JsonData.Clone(beforeFallback), JsonData.Clone(desired)); }
         catch (Exception ex) { fallbackError = ex; }
         if (fallbackError is DnsCommandStillRunningException) throw fallbackError;
@@ -311,13 +428,25 @@ public sealed class DnsSessionManager
             primaryError, fallbackError ?? new IOException("Резервная команда завершилась без подтверждённого изменения действующего DNS."));
     }
 
-    private async Task<AdapterDnsSnapshot> ReadValidatedAsync(string id)
+    internal async Task<AdapterDnsSnapshot> ReadValidatedAsync(string id)
     {
         var snapshot = await backend.ReadAsync(id);
         DnsState.Validate(snapshot);
         if (Guid.Parse(snapshot.AdapterId) != Guid.Parse(id)) throw new IOException("Получен снимок другого адаптера; DNS не изменён.");
         return snapshot;
     }
+    // Read-only verification for explicit Restore/Disable when there is no owned snapshot.
+    // A foreign resolver may legitimately use loopback. Never overwrite it or claim we restored it.
+    internal async Task VerifyNoUnownedLoopbackAsync(string adapterId)
+    {
+        if (!Guid.TryParse(adapterId, out var id) || id==Guid.Empty) throw new InvalidOperationException("Не выбран адаптер для проверки DNS.");
+        var current = await ReadValidatedAsync(id.ToString("D"));
+        DnsAudit.Record("no-journal","read",state:current);
+        if (HasLocalDns(current)) throw Unowned();
+    }
+    private static bool HasLocalDns(AdapterDnsSnapshot current) =>
+        new[] { current.IPv4, current.IPv6 }.Where(f => f.Enabled)
+            .SelectMany(f => f.Servers.Concat(f.EffectiveServers)).Any(DnsState.IsLocal);
     private static DnsFamilySnapshot Target(DnsOperation operation, DnsFamily family) => operation == DnsOperation.Relay
         ? DnsState.Loopback(family) : new() { Family = family, Enabled = true, Source = DnsSource.Dhcp, Servers = [], EffectiveServers = [] };
     private static bool MatchesRecoveryConfiguration(DnsFamilySnapshot current, DnsFamilySnapshot original, DnsOperation operation, bool restorationStarted) =>
@@ -330,10 +459,16 @@ public sealed class DnsSessionManager
             throw new InvalidOperationException("Настройки DNS " + original.Family + " отличаются от сохранённых. Текущая настройка не перезаписана; исходные DNS и журнал сохранены."
                 + (current.Enabled && current.Source == DnsSource.Dhcp ? " Если нужно оставить автоматический DNS, нажмите «DNS автоматически (DHCP)»." : ""));
     }
-    private void Save(DnsJournal journal) => AtomicStore.Write(journalPath, journal, protectFile);
+    private void Save(DnsJournal journal)
+    {
+        AtomicStore.Write(journalPath, journal, protectFile);
+        DnsAudit.Record("journal","saved",adapterId:journal.Original?.AdapterId,reason:journal.Finished?"finished":
+            journal.PendingWriterPid!=null?"writer-pending":(journal.IPv4Touched,journal.IPv6Touched) switch {
+                (true,true)=>"both",(true,false)=>"ipv4",(false,true)=>"ipv6",_=>"none"});
+    }
     private void SavePendingWriter(DnsJournal journal, DnsCommandStillRunningException writer)
     {
-        journal.Version = 2;
+        if(journal.Version<2) journal.Version = 2;
         journal.PendingWriterPid = writer.ProcessId;
         journal.PendingWriterStartUtcTicks = writer.StartUtcTicks;
         Save(journal);
@@ -344,9 +479,13 @@ public sealed class DnsSessionManager
     { if (family == DnsFamily.IPv4) journal.IPv4Touched = value; else journal.IPv6Touched = value; }
     private static void ValidateJournal(DnsJournal journal)
     {
-        if (journal.Version is not (1 or 2) || !Enum.IsDefined(typeof(DnsOperation), journal.Operation) || !Guid.TryParse(journal.SessionId, out _) || journal.CreatedUtc == default || journal.Original == null)
+        if ((journal.Operation==DnsOperation.EmergencyAutomatic ? journal.Version!=3 : journal.Version is not (1 or 2)) || !Enum.IsDefined(typeof(DnsOperation), journal.Operation) || !Guid.TryParse(journal.SessionId, out _) || journal.CreatedUtc == default || journal.Original == null)
             throw new InvalidDataException("Не хватает обязательных полей журнала.");
         DnsState.Validate(journal.Original);
+        if(journal.Operation!=DnsOperation.EmergencyAutomatic && HasLocalDns(journal.Original))
+            throw new InvalidDataException("Исходный DNS в обычном журнале содержит локальный адрес. Восстановление заблокировано.");
+        if(journal.Finished && journal.PendingWriterPid!=null)
+            throw new InvalidDataException("Завершённый журнал содержит незавершённую команду.");
         if ((journal.PendingWriterPid is null) != (journal.PendingWriterStartUtcTicks is null)
             || journal.PendingWriterPid is <= 0 || journal.PendingWriterStartUtcTicks is <= 0
             || journal.PendingWriterStartUtcTicks > DateTime.MaxValue.Ticks)
@@ -359,11 +498,12 @@ public sealed class DnsSessionManager
         // A finished primary remains until its stale backup has been removed.
         File.Delete(journalPath + ".bak");
         File.Delete(journalPath);
+        DnsAudit.Record("journal","retired");
         requiresJournal = false;
         managed = false;
     }
 
-    private enum DnsOperation { Relay, Automatic }
+    private enum DnsOperation { Relay, Automatic, EmergencyAutomatic }
     private sealed class DnsJournal
     {
         [JsonRequired] public int Version { get; set; }
@@ -385,11 +525,25 @@ public sealed class DnsSessionManager
 
 internal static class DnsState
 {
+    internal static bool IsLocal(string value)
+    {
+        var address=IPAddress.Parse(value);
+        return IPAddress.IsLoopback(address.IsIPv4MappedToIPv6?address.MapToIPv4():address);
+    }
     public static DnsFamilySnapshot Family(AdapterDnsSnapshot snapshot, DnsFamily family) => family == DnsFamily.IPv4 ? snapshot.IPv4 : snapshot.IPv6;
     public static DnsFamilySnapshot Loopback(DnsFamily family)
     {
         string address = family == DnsFamily.IPv4 ? "127.0.0.1" : "::1";
         return new() { Family = family, Enabled = true, Source = DnsSource.Static, Servers = [address], EffectiveServers = [address] };
+    }
+    // Keep the comparison across service restarts without persisting DHCP leases or a
+    // second copy of the user's DNS addresses. The actual journal is still required.
+    internal static string ConfigurationKey(AdapterDnsSnapshot snapshot)
+    {
+        static string Settings(DnsFamilySnapshot s)=>s.Enabled+"|"+s.Source+"|"+
+            string.Join(",",s.Servers.Select(address=>IPAddress.Parse(address).ToString()));
+        string key=Guid.Parse(snapshot.AdapterId).ToString("N")+"|"+Settings(snapshot.IPv4)+"|"+Settings(snapshot.IPv6);
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(key)));
     }
     public static bool SameConfiguration(DnsFamilySnapshot a, DnsFamilySnapshot b) => a.Family == b.Family && a.Enabled == b.Enabled && a.Source == b.Source && EqualAddresses(a.Servers, b.Servers);
     public static bool IsOrderedStaticPrefix(DnsFamilySnapshot actual, DnsFamilySnapshot desired) => actual.Family == desired.Family && actual.Enabled == desired.Enabled
@@ -400,7 +554,7 @@ internal static class DnsState
         var actual = Family(snapshot, desired.Family);
         // DHCP owns its lease and observed addresses; restoring DHCP must not pin an obsolete lease.
         return SameConfiguration(actual, desired) && (desired.Source == DnsSource.Dhcp
-            ? !actual.EffectiveServers.Any(x => IPAddress.IsLoopback(IPAddress.Parse(x)))
+            ? !actual.EffectiveServers.Any(IsLocal)
             : !snapshot.Up || EqualAddresses(actual.EffectiveServers, desired.Servers));
     }
     private static bool EqualAddresses(string[] a, string[] b) => a.Length == b.Length && a.Zip(b).All(x => IPAddress.Parse(x.First).Equals(IPAddress.Parse(x.Second)));
@@ -624,11 +778,10 @@ public sealed class WinDnsBackend : IDnsRecoveryBackend
                 { ProcessId = process.Id, StartUtcTicks = startUtcTicks }; }
             throw new TimeoutException(label + " не завершилась за " + deadline.TotalSeconds + " с. Программа проверяет фактический DNS перед дальнейшим восстановлением.");
         }
+        DnsAudit.Record("windows.writer",process.ExitCode==0?"ok":"failed",exitCode:process.ExitCode,reason:label=="netsh"?"netsh":"dns-client");
         if (process.ExitCode != 0)
         {
-            string detail = (await error + " " + await output).Trim();
-            if (detail.Length > 800) detail = detail[..800];
-            throw new IOException(label + " вернула код " + process.ExitCode + ": " + detail);
+            throw new IOException(label + " вернула код " + process.ExitCode + ".");
         }
     }
 }

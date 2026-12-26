@@ -20,6 +20,37 @@ public static class BundledChannelTests
             try { await test(); report(name, true, ""); } catch (Exception ex) { report(name, false, ex.ToString()); }
         }
         static void Require(bool condition, string reason) { if (!condition) throw new Exception(reason); }
+        await Check("current verified DNS providers and disabled classic MagicDNS", () =>
+        {
+            var catalog=BundledChannels.All();
+            Require(catalog.Any(p=>p.DohUrl=="https://dns.webshiftvpn.ru/dns-query" && p.Servers.SequenceEqual(["79.174.90.44"]) && p.Enabled),
+                "Missing WebShift published DoH profile.");
+            Require(catalog.Any(p=>p.DohUrl=="https://luma.dagami.ru/dns-query" && p.Servers.SequenceEqual(["91.218.247.249"]) && p.Enabled),
+                "Missing independently checked Dagami reserve.");
+            Require(catalog.Single(p=>p.Name=="DNS-AI").Servers.SequenceEqual(["45.15.184.29","46.29.165.153","2a12:5940:d4ef::2","2a00:b700:3::1:96"]),
+                "DNS-AI still has superseded addresses.");
+            Require(!catalog.Any(p=>p.Name.StartsWith("MagicDNS") && p.Mode==DnsMode.Udp && p.Enabled),
+                "The provider closed ordinary port 53.");
+            return Task.CompletedTask;
+        });
+        await Check("a full November installation replaces only verified presets and keeps a personal equivalent",() =>
+        {
+            var magic=new ChannelProfile {Id="9a4e83485c9945c6ba6a46b914573e2c",Name="MagicDNS (UDP/TCP, 2026-11)",Servers=["217.144.190.216","109.120.187.249"]};
+            var single=new ChannelProfile {Id="c34d7caffe4e4254b92cab992f296108",Name="DNS-AI (DoH 194.87.196.13)",Mode=DnsMode.Doh,Servers=["194.87.196.13"],DohUrl="https://dns.dns-ai.ru/dns-query"};
+            var config=new AppConfig {Profiles=Enumerable.Range(1,30).Select(i=>new ChannelProfile {Name="User "+i,Servers=["192.0.2."+i]}).ToList()};
+            config.Profiles.AddRange([magic,single]);
+            var before=JsonData.Encode(config.Profiles.Take(30).ToList());
+            var result=ServiceInstaller.AddUpgradeCatalog(config,"2026-11-20",true,out int added,out _);
+            Require(added==2 && result.Profiles.Count==32 && JsonData.Encode(result.Profiles.Take(30).ToList())==before
+                && result.Profiles.Any(p=>p.DohUrl=="https://dns.webshiftvpn.ru/dns-query")
+                && result.Profiles.Any(p=>p.DohUrl=="https://luma.dagami.ru/dns-query"),
+                "Two new DoH endpoints did not fit a full catalog.");
+            magic.Id=Guid.NewGuid().ToString("N");
+            single.Name="Manually edited";
+            Require(JsonData.Encode(BundledChannels.AddMissing(config,out _))==JsonData.Encode(config),
+                "A personal channel or edited profile was retired.");
+            return Task.CompletedTask;
+        });
         await Check("the 0.1.26 catalog adds all four MTS profiles and preserves a manual import", () =>
         {
             var oldCatalog = BundledChannels.All().Where(p => !IsMtsProfile(p)).ToList();
@@ -196,7 +227,7 @@ public static class BundledChannelTests
             Require(all.Profiles.Single(p => p.Name == "Bezmezhau").Servers.SequenceEqual(["143.20.64.55", "31.58.216.201"]),
                 "Bezmezhau still uses the previous primary or lost its documented secondary.");
             Require(all.Profiles.Single(p => p.Name == "dns.malw.link (DoH)").Servers.SequenceEqual(["179.254.166.171"]), "An unverified secondary server was incorrectly added to DoH.");
-            Require(all.Profiles.Count(p => p.Name.StartsWith("MagicDNS", StringComparison.Ordinal)) == 3, "Working MagicDNS variants were not shipped with the catalog.");
+            Require(all.Profiles.Count(p => p.Name.StartsWith("MagicDNS", StringComparison.Ordinal) && p.Mode == DnsMode.Doh) == 2, "Working MagicDNS variants were not shipped with the catalog.");
             Require(all.Profiles.Single(p => p.Name == "Dagami (DoH, 2026-11)").Servers.SequenceEqual(["48.102.213.179"]), "Current published Dagami bootstrap is missing.");
             Require(!all.Profiles.Single(p => p.Name == "Dagami (DoH)").Enabled && !all.Profiles.Single(p => p.Name == "Astracat (Commonnet DoH)").Enabled,
                 "Historical or failed optional candidates were silently enabled in a fresh catalog.");
@@ -206,7 +237,7 @@ public static class BundledChannelTests
         {
             var catalog = BundledChannels.All();
             var zapret = catalog.Where(p => p.Name.StartsWith("Zapret DNS", StringComparison.Ordinal)).ToList();
-            Require(zapret.Count == 4 && zapret.All(p => !p.Enabled && p.Note.Contains("24.11.2026")
+            Require(zapret.Count == 4 && zapret.All(p => !p.Enabled && p.Note.Contains("14.12.2026")
                 && p.Note.Contains("https://dns.zapret.moe/") && p.Note.Contains("без постоянного IP")),
                 "Historical Zapret variants were dropped, enabled or presented as current fixed-IP defaults.");
             foreach (var profile in zapret)

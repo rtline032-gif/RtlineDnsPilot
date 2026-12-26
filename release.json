@@ -1,6 +1,6 @@
 {
-  "version": "0.1.31",
-  "title": "RtlineDnsPilot 0.1.31 — восстановление DNS Windows",
-  "notes": "release-notes-0.1.31.md",
+  "version": "0.1.33",
+  "title": "RtlineDnsPilot 0.1.33 — восстановление DNS и диагностика службы",
+  "notes": "release-notes-0.1.33.md",
   "prerelease": true
 }

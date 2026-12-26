@@ -105,7 +105,7 @@ public static class ApplicationUpdateLauncherTests
         await Check("cached update routing never redirects service or recovery helper modes", async f =>
         {
             var request = await f.Prepare(); f.BeginWorker(request); Require(await f.Launcher.CompleteAsync(request) == 0, "Fixture update failed.");
-            foreach (var mode in new[] { "--service", "--install-service", "--restore-dns", "--automatic-dns", "--probe", "--ui-smoke", "--skip-update-route" })
+            foreach (var mode in new[] { "--service", "--install-service", "--restore-dns", "--automatic-dns", "--emergency-automatic-dns", "--probe", "--ui-smoke", "--skip-update-route" })
             {
                 int calls = f.Host.Starts.Count;
                 Require(!f.Launcher.TryLaunchCurrent([mode], out _) && f.Host.Starts.Count == calls, "A privileged/diagnostic mode followed a GUI pointer: " + mode);

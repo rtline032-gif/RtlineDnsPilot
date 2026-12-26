@@ -24,6 +24,22 @@ public static partial class ServiceClient
     }
     public static async Task<RpcReply> SendAsync(RpcRequest request,CancellationToken token=default)
     {
+        if(request.Command is not ("enable" or "disable" or "configure" or "select"))
+            return await SendCoreAsync(request,token);
+        using var op=DnsAudit.Begin("rpc-"+request.Command,request.Config?.AdapterId);
+        request.OperationId=DnsAudit.CurrentId;
+        DnsAudit.Record("rpc.send","requested");
+        try
+        {
+            var answer=await SendCoreAsync(request,token);
+            DnsAudit.Record("rpc.reply",answer.Ok?"ok":"failed");
+            return answer;
+        }
+        catch(Exception ex) { DnsAudit.Record("rpc.receive","failed",ex); throw; }
+    }
+
+    private static async Task<RpcReply> SendCoreAsync(RpcRequest request,CancellationToken token)
+    {
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(request.Command is "status" or "history" or "share-candidates" or "probe-diagnostics" or "relay-diagnostics"?TimeSpan.FromSeconds(3):TimeSpan.FromSeconds(150));
         using var pipe=new NamedPipeClientStream(".",AppPaths.PipeName,PipeDirection.InOut,PipeOptions.Asynchronous);
@@ -64,22 +80,65 @@ public static partial class ServiceClient
         => Version.TryParse(status.ServiceVersion,out var actual)
             && new Version(actual.Major,actual.Minor,Math.Max(0,actual.Build),Math.Max(0,actual.Revision))
                 ==new Version(expected.Major,expected.Minor,Math.Max(0,expected.Build),Math.Max(0,expected.Revision));
-    public static Task RecoverAsync()=>RunElevatedAsync("--restore-dns");
-    public static Task ResetAutomaticAsync(string adapterId)
+    public static Task RecoverAsync()=>RunDnsHelperAsync("--restore-dns",null,StartDnsChild);
+    public static Task ResetAutomaticAsync(string adapterId)=>RunDnsHelperAsync("--automatic-dns",adapterId,StartDnsChild);
+    public static Task EmergencyAutomaticAsync(string adapterId)=>RunDnsHelperAsync("--emergency-automatic-dns",adapterId,StartDnsChild);
+    private static Task<int> StartDnsChild(ProcessStartInfo info)
     {
-        if(!Guid.TryParse(adapterId,out var id)) throw new ArgumentException("Выберите физический сетевой адаптер для автоматического DNS.",nameof(adapterId));
-        var sid=WindowsIdentity.GetCurrent().User?.Value??throw new InvalidOperationException("Не определён пользователь Windows.");
-        return RunElevatedAsync("--automatic-dns","--adapter-id",id.ToString("D"),"--owner-sid",sid);
+        // A synchronous launch failure (including UAC cancellation) is different
+        // from losing the result of a command that might have changed DNS already.
+        return WaitAsync(Process.Start(info)??throw new InvalidOperationException("Не удалось открыть окно UAC."));
+        static async Task<int> WaitAsync(Process child)
+        {
+            using(child) { await child.WaitForExitAsync(); return child.ExitCode; }
+        }
+    }
+    internal static async Task RunDnsHelperAsync(string command,string? adapterId,Func<ProcessStartInfo,Task<int>> start)
+    {
+        string operationName=DnsHelperRequest.Operation(command)??throw new ArgumentException("Неизвестная команда DNS.");
+        string? sid=null;
+        if(command!="--restore-dns")
+        {
+            if(!Guid.TryParse(adapterId,out var guid) || guid==Guid.Empty) throw new ArgumentException("Выберите физический сетевой адаптер для автоматического DNS.",nameof(adapterId));
+            adapterId=guid.ToString("D");
+            using var user=WindowsIdentity.GetCurrent();
+            sid=user.User?.Value??throw new InvalidOperationException("Не определён пользователь Windows.");
+        }
+        using var operation=DnsAudit.Begin(operationName,adapterId);
+        Guid id=DnsAudit.CurrentId;
+        var args=DnsHelperRequest.Arguments(command,adapterId,sid,id);
+        var info=ElevatedStartInfo(Path.Combine(AppContext.BaseDirectory,"RtlineDnsPilot.exe"),args);
+        DnsAudit.Record("helper.launch","requested");
+        Task<int> completion;
+        try { completion=start(info); }
+        catch(Exception ex)
+        {
+            DnsAudit.Record("helper.launch","failed",ex,reason:ex is System.ComponentModel.Win32Exception { NativeErrorCode:1223 }?"uac-cancelled":"start-failed");
+            throw new InvalidOperationException(HelperDiagnostics.LaunchError(ex,id),ex);
+        }
+        int code;
+        try { code=await completion; }
+        catch(Exception ex)
+        {
+            DnsAudit.Record("helper.wait","failed",ex);
+            throw new IOException($"Не удалось получить результат помощника DNS. Проверьте состояние службы. ID операции {id:D}.",ex);
+        }
+        DnsAudit.Record("helper.exit",code==0?"ok":"failed",exitCode:code);
+        if(code!=0) throw HelperDiagnostics.ExitError(code,id);
     }
     private static Task RunElevatedAsync(params string[] args)=>RunElevatedExecutableAsync(Path.Combine(AppContext.BaseDirectory,"RtlineDnsPilot.exe"),args);
-    private static async Task RunElevatedExecutableAsync(string executable,params string[] args)
+    private static ProcessStartInfo ElevatedStartInfo(string executable,string[] args)
     {
         var info=new ProcessStartInfo(executable)
         { UseShellExecute=true,Verb="runas",WindowStyle=ProcessWindowStyle.Hidden };
         foreach(var arg in args) info.ArgumentList.Add(arg);
-        using var process=Process.Start(info)??throw new InvalidOperationException("Не удалось открыть окно UAC.");
+        return info;
+    }
+    private static async Task RunElevatedExecutableAsync(string executable,params string[] args)
+    {
+        using var process=Process.Start(ElevatedStartInfo(executable,args))??throw new InvalidOperationException("Не удалось открыть окно UAC.");
         await process.WaitForExitAsync();
-        if(process.ExitCode!=0) throw new InvalidOperationException("Операция администратора завершилась с ошибкой. См. сообщение помощника и service.log.");
+        if(process.ExitCode!=0) throw new InvalidOperationException($"Операция администратора завершилась с кодом {process.ExitCode}. Проверьте сообщение помощника и журнал в %ProgramData%\\NetPilot.");
     }
 }
 
@@ -123,9 +182,15 @@ internal sealed class ServiceRpc(MonitorEngine engine,string ownerSid,string pip
                 using var timeout=CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(150));
                 RpcReply reply;
                 bool reportOnly=false;
+                IDisposable? scope=null;
                 try
                 {
                     var request=JsonData.Decode<RpcRequest>(await PipeMessages.ReadAsync(pipe,1024*1024,timeout.Token));
+                    if(request.Command is "enable" or "disable" or "configure" or "select")
+                    {
+                        scope=DnsAudit.Begin("rpc-"+request.Command,request.Config?.AdapterId,request.OperationId);
+                        DnsAudit.Record("rpc.accept","start");
+                    }
                     reportOnly=request.Command is "history" or "share-candidates" or "probe-diagnostics" or "relay-diagnostics";
                     if(reportOnly)
                     {
@@ -155,7 +220,12 @@ internal sealed class ServiceRpc(MonitorEngine engine,string ownerSid,string pip
                         reply=new RpcReply {Ok=true,Status=engine.GetStatus()};
                     }
                 }
-                catch(Exception ex) { reply=new RpcReply {Ok=false,Error=ex.Message,Status=reportOnly?null:engine.GetStatus()}; }
+                catch(Exception ex)
+                {
+                    DnsAudit.Record("rpc.execute","failed",ex);
+                    reply=new RpcReply {Ok=false,Error=ex.Message+(scope==null?"":$" ID операции {DnsAudit.CurrentId:D}."),Status=reportOnly?null:engine.GetStatus()};
+                }
+                finally { scope?.Dispose(); }
                 await PipeMessages.WriteAsync(pipe,JsonData.Encode(reply),timeout.Token);
                 // DisconnectNamedPipe discards unread buffered bytes on Windows.
                 // Existing clients close their one-request connection after reading the
@@ -168,7 +238,7 @@ internal sealed class ServiceRpc(MonitorEngine engine,string ownerSid,string pip
             }
             catch(OperationCanceledException) when(token.IsCancellationRequested) { break; }
             catch(Exception ex) when(ex is IOException or OperationCanceledException or System.Text.Json.JsonException or ArgumentException)
-            { NativeServiceHost.Log("RPC: "+ex.Message); }
+            { DnsAudit.Record("rpc.transport","failed",ex); }
             // A broken read sets IsConnected=false, but the server still needs
             // Disconnect to accept another client instead of spinning on the old one.
             finally { if(accepted) pipe.Disconnect(); }
@@ -189,7 +259,10 @@ public sealed class InstallReceipt
 internal static partial class ServiceInstaller
 {
     private static readonly string[] PackageFiles = ["RtlineDnsPilot.exe", "RtlineDnsPilot.dll", "RtlineDnsPilot.deps.json", "RtlineDnsPilot.runtimeconfig.json"];
-    public static bool IsAdministrator=>new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+    public static bool IsAdministrator
+    {
+        get { using var identity=WindowsIdentity.GetCurrent(); return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator); }
+    }
     public static async Task InstallAsync(string sid,bool forceRestart=false)
     {
         RequireAdmin(); sid=new SecurityIdentifier(sid).Value;
@@ -244,12 +317,52 @@ internal static partial class ServiceInstaller
             {
                 RevalidateProtectedPackage(rollback.Current);
                 SaveRollbackSnapshot(rollback.Snapshot);
+                await ReplaceStoppedServiceAsync(rollback.Current,package,()=>WriteReceipt(previous,sid,rollbackId),
+                    new NativeServiceRollbackPlatform(sid));
+                return;
             }
             WritePackage(package);
         }
         WriteReceipt(previous,sid,rollbackId);
         if(!installed) await ScAsync("create",AppPaths.ServiceName,"binPath=","\""+AppPaths.InstalledExe+"\" --service","start=","auto","DisplayName=","RtlineDnsPilot DNS");
         await ConfigureAndStartAsync();
+    }
+
+    // Called only for a stopped, owned installation with a verified previous package in memory.
+    internal static async Task ReplaceStoppedServiceAsync(ServiceRollbackState current,IReadOnlyDictionary<string,byte[]> package,
+        Action writeReceipt,IServiceRollbackPlatform platform)
+    {
+        platform.RevalidateCurrent(current);
+        bool starting=false;
+        try
+        {
+            platform.WritePackage(package);
+            writeReceipt();
+            starting=true;
+            await platform.StartAsync();
+        }
+        catch(Exception installError)
+        {
+            DnsAudit.Record("install.replace","failed",installError);
+            try
+            {
+                if(starting) await platform.RestoreAndStopAsync();
+                platform.WritePackage(current.Package);
+                var previous=JsonData.Clone(current.Receipt);
+                // This update already replaced the previous rollback snapshot.
+                previous.RollbackSnapshotId=null;
+                platform.WriteReceipt(previous);
+                await platform.StartAsync();
+                await platform.ConfirmAsync(Version.Parse(previous.Version));
+                DnsAudit.Record("install.recovery","ok");
+            }
+            catch(Exception recoveryError)
+            {
+                DnsAudit.Record("install.recovery","failed",recoveryError);
+                throw new AggregateException("Обновление и восстановление прежней службы не подтверждены. Проверьте DNS и выполните «Исправить службу».",installError,recoveryError);
+            }
+            throw new IOException("Обновление прервано. Возвращён прежний пакет службы. Управление DNS выключено.",installError);
+        }
     }
 
     internal static AppConfig AddUpgradeCatalog(AppConfig config,string? previousRevision,bool previouslyInstalled,out int added,out int pending)
@@ -434,7 +547,7 @@ internal static partial class ServiceInstaller
 
     public static Task RestoreAsync(bool uninstall) => RestoreCoreAsync(uninstall);
 
-    private static async Task RestoreCoreAsync(bool uninstall, string? automaticResetAdapterId = null, bool forServiceUpdate = false, bool preserveManualDns = false)
+    private static async Task RestoreCoreAsync(bool uninstall, string? automaticResetAdapterId = null, bool forServiceUpdate = false, bool preserveManualDns = false, bool emergency = false)
     {
         RequireAdmin();
         VerifyStateDirectory();
@@ -452,7 +565,8 @@ internal static partial class ServiceInstaller
                 if(!ServiceProcessRunning()) { stopped=true; break; }
                 await Task.Delay(500);
             }
-            if(!stopped) throw new InvalidOperationException("Служба ещё работает; ручное восстановление не начато, чтобы не создать гонку.");
+            if(!stopped) throw new TimeoutException("Служба ещё работает. Ручное восстановление не начато, чтобы не создать гонку.");
+            DnsAudit.Record("service.stop","verified");
         }
         if(automaticResetAdapterId is not null)
         {
@@ -460,14 +574,30 @@ internal static partial class ServiceInstaller
             VerifyStateDirectory();
         }
         var manager=new DnsSessionManager(AppPaths.ServiceData,protectFile:ProtectFileOwner);
-        if(automaticResetAdapterId is not null) await manager.ResetAutomaticAsync(automaticResetAdapterId);
-        else if(manager.HasJournal)
+        bool hasJournal=manager.HasJournal;
+        DnsAudit.Record("helper.recovery","inspect",adapterId:automaticResetAdapterId,reason:hasJournal?"journal-present":"no-journal");
+        if(automaticResetAdapterId is not null)
+        {
+            if(emergency) await manager.EmergencyAutomaticAsync(automaticResetAdapterId);
+            else await manager.ResetAutomaticAsync(automaticResetAdapterId);
+        }
+        else if(hasJournal)
         {
             if(forServiceUpdate) await manager.RestoreForServiceUpdateAsync(preserveManualDns);
             else await manager.RestoreAsync();
         }
         var path=Path.Combine(AppPaths.ServiceData,"config.json");
-        if(AtomicStore.Read<AppConfig>(path) is AppConfig config)
+        var config=AtomicStore.Read<AppConfig>(path);
+        if(!hasJournal && !forServiceUpdate && !uninstall && automaticResetAdapterId is null)
+        {
+            // The service may already have restored the adapter while stopping.
+            // A missing snapshot alone does not establish that DNS is usable.
+            if(!Guid.TryParse(config?.AdapterId,out var id) || id==Guid.Empty)
+                throw new InvalidDataException("Нет журнала и не удалось определить адаптер службы. Восстановление DNS не подтверждено.");
+            await manager.VerifyNoUnownedLoopbackAsync(id.ToString("D"));
+            DnsAudit.Record("helper.recovery","verified",adapterId:id.ToString("D"),reason:"no-loopback");
+        }
+        if(config is not null)
         {
             config.ManagementRequested=false; AtomicStore.Write(path,config,ProtectFileOwner); ProtectFileOwner(path);
             if(File.Exists(path+".bak")) ProtectFileOwner(path+".bak");
@@ -476,10 +606,11 @@ internal static partial class ServiceInstaller
         if(forServiceUpdate)
             NativeServiceHost.Log("Управление DNS выключено перед обновлением службы.");
         else if(automaticResetAdapterId is null)
-            NativeServiceHost.Log(uninstall?"Служба удалена; DNS восстановлен. История сохранена.":"Ручное восстановление DNS выполнено; управление выключено.");
+            NativeServiceHost.Log(uninstall?"Служба удалена. История сохранена.":hasJournal?
+                "Ручное восстановление DNS выполнено. Управление выключено.":"Активного журнала нет. Локальный DNS на адаптере не обнаружен. Управление выключено.");
     }
 
-    public static async Task ResetAutomaticDnsAsync(string adapterId,string ownerSid)
+    public static async Task ResetAutomaticDnsAsync(string adapterId,string ownerSid,bool emergency=false)
     {
         RequireAdmin();
         if(!Guid.TryParse(adapterId,out var id)) throw new ArgumentException("Некорректный GUID выбранного адаптера.",nameof(adapterId));
@@ -493,7 +624,7 @@ internal static partial class ServiceInstaller
         _=WindowsAdapters.Resolve(id.ToString("D"));
         // Stop the owned service first. The explicit automatic goal can retain
         // already verified DHCP without restoring the user's former manual DNS.
-        await RestoreCoreAsync(false,id.ToString("D"));
+        await RestoreCoreAsync(false,id.ToString("D"),emergency:emergency);
         NativeServiceHost.Log("DNS выбранного адаптера переведён в автоматический режим. Управление выключено; служба остановлена.");
     }
 
@@ -542,6 +673,13 @@ internal static partial class ServiceInstaller
         security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid,null),FileSystemRights.ReadAndExecute,inheritance,PropagationFlags.None,AccessControlType.Allow));
         new DirectoryInfo(path).SetAccessControl(security);
     }
+    internal static void VerifyAuditPath(string path)
+    {
+        VerifyNoReparseAncestors(AppPaths.ServiceData);
+        VerifyTrustedObject(AppPaths.ServiceData,true);
+        if(File.Exists(path)) VerifyTrustedObject(path,false);
+        if(File.Exists(path+".previous")) VerifyTrustedObject(path+".previous",false);
+    }
     internal static void VerifyStateDirectory()
     {
         if(!Directory.Exists(AppPaths.ServiceData)) return;
@@ -575,7 +713,36 @@ internal static partial class ServiceInstaller
             :new FileInfo(path).GetAccessControl(AccessControlSections.Owner|AccessControlSections.Access);
         if(!IsTrustedAcl(acl)) throw new UnauthorizedAccessException("Путь доступен для изменения без прав администратора: "+path+". Привилегированное чтение и восстановление заблокированы.");
     }
-    private static void ProtectFileOwner(string path)
+    internal static FileStream? AcquireHelperLease(bool initialize=false)
+    {
+        RequireAdmin();
+        VerifyNoReparseAncestors(AppPaths.ServiceData);
+        if(!Directory.Exists(AppPaths.ServiceData))
+        {
+            if(ServiceClient.IsInstalled) throw new InvalidDataException("Нет защищённого каталога состояния установленной службы.");
+            if(!initialize) return null;
+            SecureDirectory(AppPaths.ServiceData);
+        }
+        VerifyTrustedObject(AppPaths.ServiceData,true);
+        var path=Path.Combine(AppPaths.ServiceData,"helper.lock");
+        if(File.Exists(path)) VerifyTrustedObject(path,false);
+        // Keep the handle across SCM shutdown, journal recovery and package changes.
+        // A crash releases the handle. The empty file is never a marker of ownership.
+        return OpenHelperLease(AppPaths.ServiceData,ProtectedFileSecurity(readableByUsers:false));
+    }
+
+    internal static FileStream OpenHelperLease(string directory,FileSecurity security)
+    {
+        try
+        {
+            return new FileInfo(Path.Combine(directory,"helper.lock")).Create(FileMode.OpenOrCreate,
+                FileSystemRights.Read|FileSystemRights.Write,FileShare.None,4096,FileOptions.None,security);
+        }
+        catch(IOException ex) when((ex.HResult & 0xffff)==32) { throw new HelperBusyException(ex); }
+    }
+
+    private static void ProtectFileOwner(string path)=>new FileInfo(path).SetAccessControl(ProtectedFileSecurity(readableByUsers:true));
+    internal static FileSecurity ProtectedFileSecurity(bool readableByUsers)
     {
         // Do not inherit a writable source-file ACL when copying a user-owned package
         // into the elevated service's installation directory.
@@ -584,8 +751,8 @@ internal static partial class ServiceInstaller
         acl.SetOwner(admin);
         acl.AddAccessRule(new FileSystemAccessRule(admin,FileSystemRights.FullControl,AccessControlType.Allow));
         acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid,null),FileSystemRights.FullControl,AccessControlType.Allow));
-        acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid,null),FileSystemRights.ReadAndExecute,AccessControlType.Allow));
-        new FileInfo(path).SetAccessControl(acl);
+        if(readableByUsers) acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid,null),FileSystemRights.ReadAndExecute,AccessControlType.Allow));
+        return acl;
     }
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] [return:MarshalAs(UnmanagedType.Bool)] private static extern bool CreateDirectoryW(string path,IntPtr attributes);
     internal static bool IsTrustedAcl(FileSystemSecurity security)
@@ -615,9 +782,20 @@ internal static partial class ServiceInstaller
         var stdout=p.StandardOutput.ReadToEndAsync(); var stderr=p.StandardError.ReadToEndAsync();
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(40));
         try { await p.WaitForExitAsync(timeout.Token); }
-        catch(OperationCanceledException) { try { p.Kill(); } catch(InvalidOperationException) {} throw new TimeoutException("Windows не завершила команду службы."); }
-        string output=(await stdout)+(await stderr);
-        if(p.ExitCode!=0 && !(allowAlreadyStopped && p.ExitCode is 1062 or 1060) && !(args[0]=="start"&&p.ExitCode==1056))
-            throw new InvalidOperationException("sc.exe "+args[0]+" завершился с кодом "+p.ExitCode+": "+output.Trim());
+        catch(OperationCanceledException ex)
+        {
+            DnsAudit.Record("service.control","timeout",ex,reason:ServiceCommand(args[0]));
+            try { p.Kill(); } catch(InvalidOperationException) {}
+            throw new TimeoutException("Windows не завершила команду службы.",ex);
+        }
+        await Task.WhenAll(stdout,stderr);
+        var accepted=HelperDiagnostics.AcceptScExit(args[0],p.ExitCode,allowAlreadyStopped);
+        DnsAudit.Record("service.control",accepted?"ok":"failed",exitCode:p.ExitCode,reason:ServiceCommand(args[0]));
+        if(!accepted) throw new System.ComponentModel.Win32Exception(p.ExitCode,"sc.exe "+args[0]+" завершился с кодом "+p.ExitCode+".");
     }
+    private static string ServiceCommand(string command)=>command switch
+    {
+        "create"=>"create", "config"=>"config", "stop"=>"stop", "start"=>"start", "delete"=>"delete",
+        "failure"=>"failure", "failureflag"=>"failureflag", _=>"other"
+    };
 }

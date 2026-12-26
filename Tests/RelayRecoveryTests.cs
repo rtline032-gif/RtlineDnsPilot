@@ -26,6 +26,165 @@ public static class RelayRecoveryTests
             }
         }
 
+        await Check("transient native RPC failure retries only the still-owned DNS family",async directory=>
+        {
+            await using var fixture=new Fixture(directory);
+            await fixture.StartManagedAsync(startLoop:false);
+            fixture.Backend.RpcRestoreFailures=2;
+            await fixture.Engine.SetManagementAsync(false);
+            Require(fixture.Backend.IsOriginal && !fixture.Session.HasJournal && !fixture.Session.Managed,
+                "Transient RPC error left owned DNS stranded.");
+            Require(fixture.Backend.Writes==4 && fixture.Backend.RestoreAttempts==4,
+                "Recovery did not avoid rewriting already restored DNS families.");
+        });
+        await Check("exhausted transient RPC restores only reachable families and preserves pending journal",async directory=>
+        {
+            await using var fixture=new Fixture(directory);
+            await fixture.StartManagedAsync(startLoop:false);
+            fixture.Backend.RpcRestoreFailures=5;
+            bool failed=false;
+            try { await fixture.Engine.SetManagementAsync(false); }
+            catch(AggregateException) { failed=true; }
+            Require(failed && fixture.Session.HasJournal && fixture.Engine.GetStatus().DnsRecoveryPending
+                && fixture.Backend.Writes==3 && fixture.Backend.RestoreAttempts==4,
+                "Exhaustion ignored pending recovery or retried without a bound.");
+            fixture.Backend.RpcRestoreFailures=0;
+            await fixture.Engine.SetManagementAsync(false);
+            Require(fixture.Backend.IsOriginal && fixture.Backend.Writes==4 && !fixture.Session.HasJournal,
+                "Explicit retry after RPC returned did not finish only the remaining family.");
+        });
+        await Check("mixed RPC and permanent errors are not classified as transient",directory=>
+        {
+            var rpc=new System.Net.NetworkInformation.NetworkInformationException(1726);
+            Require(DnsSessionManager.IsTransientRpcFailure(new AggregateException(new IOException("family",rpc),rpc)),
+                "Nested native RPC should be recognized.");
+            Require(!DnsSessionManager.IsTransientRpcFailure(new AggregateException(rpc,new UnauthorizedAccessException()))
+                && !DnsSessionManager.IsTransientRpcFailure(new InvalidDataException("corrupt journal",rpc))
+                && !DnsSessionManager.IsTransientRpcFailure(new DnsCommandStillRunningException("active writer"){ProcessId=123,StartUtcTicks=1}),
+                "Retry was allowed for a permanent error or running writer.");
+            return Task.CompletedTask;
+        });
+        await Check("configuration storage failure cannot prevent explicit DNS restoration",async directory=>
+        {
+            await using var fixture=new Fixture(directory);
+            await fixture.StartManagedAsync(startLoop:false);
+            var path=Path.Combine(directory,"config.json");
+            File.Move(path,path+".test-original");Directory.CreateDirectory(path);
+            try
+            {
+                try { await fixture.Engine.SetManagementAsync(false); }
+                catch(Exception error) when(error is UnauthorizedAccessException or IOException) {}
+                Require(fixture.Backend.IsOriginal && !fixture.Session.HasJournal && !fixture.Session.Managed,
+                    "Settings failure stranded the adapter on loopback.");
+            }
+            finally { Directory.Delete(path);File.Move(path+".test-original",path); }
+        });
+        await Check("manual disable with unowned loopback does not claim successful restoration and persists error",async directory=>
+        {
+            await using var fixture=new Fixture(directory);
+            fixture.Backend.SetOrphanLoopback();
+            await RejectInvalidOperationAsync(()=>fixture.Engine.SetManagementAsync(false));
+            var status=fixture.Engine.GetStatus();
+            Require(fixture.Backend.Writes==0 && !fixture.Session.HasJournal && status.Error is not null
+                && !status.Events.Any(e=>e.Kind=="restored"),"Unowned loopback was mutated or restore was falsely reported.");
+            var saved=AtomicStore.Read<List<LogEntry>>(Path.Combine(directory,"events.json"));
+            Require(saved?.Any(e=>e.Kind=="error")==true,"The explicit restore failure was not persisted.");
+            fixture.Backend.ChangeExternalDns();
+            await fixture.Engine.SetManagementAsync(false);
+            Require(fixture.Backend.Writes==0 && fixture.Engine.GetStatus().Error is null,"Manual DNS recovery did not clear the error.");
+        });
+        await Check("user-paused three failed one-offs must keep the active relay and do no DNS writes",async directory=>
+        {
+            await using var fixture=new Fixture(directory,paused:true);
+            await fixture.StartManagedAsync(startLoop:false);
+            int writes=fixture.Backend.Writes;
+            fixture.Healthy=false;
+            for(int i=0;i<3;i++) await fixture.Engine.ProbeNowAsync();
+            var state=fixture.Engine.GetStatus();
+            Require(state.Config.MonitoringPaused && state.SystemDnsManaged && fixture.Backend.Writes==writes,
+                $"paused={state.Config.MonitoringPaused} managed={state.SystemDnsManaged} newWrites={fixture.Backend.Writes-writes}");
+        });
+        await Check("recovering after outage cannot replace externally changed DNS",async directory=>
+        {
+            await using var fixture=new Fixture(directory,paused:false);
+            await fixture.StartManagedAsync(startLoop:false);
+            fixture.Healthy=false;
+            for(int i=0;i<3;i++) await fixture.Engine.ProbeNowAsync();
+            Require(fixture.Backend.IsOriginal && !fixture.Session.Managed,"initial handoff failed");
+            fixture.Backend.ChangeExternalDns();
+            var snapshot=fixture.Backend.Snapshot;
+            int writes=fixture.Backend.Writes;
+            fixture.Healthy=true;
+            await fixture.Engine.ProbeNowAsync();
+            Require(!fixture.Session.Managed && fixture.Backend.Writes==writes && snapshot==fixture.Backend.Snapshot,
+              $"managed={fixture.Session.Managed} newWrites={fixture.Backend.Writes-writes} externallyChanged={snapshot!=fixture.Backend.Snapshot}");
+        });
+        await Check("service restart during an outage cannot replace DNS edited while the service was away",async directory=>
+        {
+            await using(var first=new Fixture(directory,paused:false))
+            {
+                await first.StartManagedAsync(startLoop:false);
+                first.Healthy=false;
+                for(int i=0;i<3;i++) await first.Engine.ProbeNowAsync();
+                Require(first.Backend.IsOriginal && !first.Session.Managed,"Initial handoff failed");
+            }
+            await using var next=new Fixture(directory,paused:false,reload:true);
+            next.Backend.ChangeExternalDns();
+            await next.Engine.ProbeNowAsync();
+            Require(next.Checks>0 && !next.Session.Managed && next.Backend.Writes==0,"Restart silently replaced manually changed DNS");
+            await next.Engine.SetManagementAsync(false);
+            await next.Engine.SetManagementAsync(true);
+            Require(next.Session.Managed,"Explicit re-enable did not accept the new settings");
+        });
+        await Check("a service restart resumes matching DNS after a fresh successful check",async directory=>
+        {
+            await using(var first=new Fixture(directory,paused:false))
+                await first.StartManagedAsync(startLoop:false);
+            await using var next=new Fixture(directory,paused:false,reload:true);
+            await next.Engine.ProbeNowAsync();
+            Require(next.Checks>0 && next.Session.Managed,"Restart with unchanged settings failed");
+        });
+        await Check("AdGuard connects while initial enable performs an upstream check",async directory=>
+        {
+            await using var fixture=new Fixture(directory,paused:false);
+            fixture.Vpn=false;
+            fixture.OnProbe=()=>fixture.Vpn=true;
+            await fixture.Engine.SetManagementAsync(true);
+            var state=fixture.Engine.GetStatus();
+            Require(state.VpnStandby && !state.SystemDnsManaged && fixture.Backend.Writes==0 && state.Statistics.Count==0,
+                $"standby={state.VpnStandby} managed={state.SystemDnsManaged} writes={fixture.Backend.Writes}");
+        });
+
+        await Check("paused one-offs retain the current upstream even with a healthy reserve",async directory=>
+        {
+            await using var fixture=new Fixture(directory,paused:true,preferPrimary:true);
+            await fixture.StartManagedAsync(startLoop:false);
+            fixture.FailedId=fixture.PrimaryId;
+            int flushes=fixture.Flushes;
+            for(int i=0;i<3;i++) await fixture.Engine.ProbeNowAsync();
+            Require(fixture.Engine.GetStatus().ActiveProfileId==fixture.PrimaryId && fixture.Flushes==flushes,
+                "Diagnostics switched the running relay while paused.");
+        });
+        await Check("50 alternating VPN and outage handoffs resume unchanged DNS only after a fresh probe",async directory=>
+        {
+            await using var fixture=new Fixture(directory,paused:false);
+            await fixture.StartManagedAsync(startLoop:false);
+            for(int i=0;i<50;i++)
+            {
+                fixture.Vpn=i%2==0;
+                fixture.Healthy=false;
+                for(int n=0;n<(fixture.Vpn==true?1:3);n++) await fixture.Engine.ProbeNowAsync();
+                Require(!fixture.Session.Managed && fixture.Backend.IsOriginal && !fixture.Session.HasJournal,
+                    "Unverified handoff "+i);
+                int checks=fixture.Checks;
+                fixture.Vpn=false;
+                fixture.Healthy=true;
+                await fixture.Engine.ProbeNowAsync();
+                Require(fixture.Session.Managed && fixture.Session.HasJournal && fixture.Checks>checks,
+                    "Unverified resume "+i);
+            }
+            Require(fixture.Backend.Writes==202,"Unexpected extra or missing DNS writes.");
+        });
         await Check("paused management preserves a healthy relay without probes or restoration",async directory=>
         {
             await using var fixture=new Fixture(directory);
@@ -257,7 +416,7 @@ public static class RelayRecoveryTests
                 && fixture.Flushes==flushes+2,
                 "The next green direct check immediately selected the failed preferred channel again or flushed a healthy cache.");
         });
-        await Check("a failed Windows DNS retry and reserve restore the original DNS without automatic reactivation",async directory=>
+        await Check("a Windows DNS failure restores the original DNS and waits before automatic retry",async directory=>
         {
             await using var fixture=new Fixture(directory,paused:false,preferPrimary:true);
             await fixture.StartManagedAsync(startLoop:false);
@@ -269,10 +428,10 @@ public static class RelayRecoveryTests
             Require(fixture.SystemLookups==3 && fixture.LatestRelay.DisposeCalls==1 && fixture.Backend.IsOriginal
                 && !fixture.Session.HasJournal && !status.DnsRecoveryPending && !status.SystemDnsManaged,
                 "A running relay kept the adapter pointed at loopback even though Windows could not resolve the monitored host.");
-            Require(status.Statistics.All(s=>s.Last?.Success==true) && !status.Config.ManagementRequested
-                && !AtomicStore.Read<AppConfig>(Path.Combine(directory,"config.json"))!.ManagementRequested
+            Require(status.Statistics.All(s=>s.Last?.Success==true) && status.Config.ManagementRequested
+                && AtomicStore.Read<AppConfig>(Path.Combine(directory,"config.json"))!.ManagementRequested
                 && status.Error?.Contains("11001",StringComparison.Ordinal)==true,
-                "Recovery lost the concrete DNS error, falsified successful website probes or did not save disabled management.");
+                "Recovery lost the concrete DNS error, falsified successful website probes or discarded the requested automatic return.");
 
             int writes=fixture.Backend.Writes;
             await fixture.Engine.ProbeNowAsync();
@@ -288,7 +447,145 @@ public static class RelayRecoveryTests
             await fixture.Engine.ProbeNowAsync();
 
             Require(fixture.SystemLookups==2 && fixture.Backend.IsOriginal && fixture.LatestRelay.DisposeCalls==1
-                && !fixture.Engine.GetStatus().Config.ManagementRequested,"A single green channel kept Windows on a failed DNS path.");
+                && fixture.Engine.GetStatus().Config.ManagementRequested,"A single green channel should release DNS but retain the automatic return.");
+        });
+        await Check("Windows DNS recovery waits out a transient failure, rechecks and backs off on repeat",async directory=>
+        {
+            await using var fixture=new Fixture(directory,paused:false);
+            await fixture.StartManagedAsync(startLoop:false);
+            fixture.Lookup=(_,_)=>HostNotFoundAsync();
+            await fixture.Engine.ProbeNowAsync();
+            fixture.Now=fixture.Now.AddSeconds(31);
+            await fixture.Engine.ProbeNowAsync();
+            Require(fixture.FactoryCalls==2 && fixture.Backend.IsOriginal && !fixture.Session.Managed,
+                "The retry did not verify DNS Windows and return the adapter to the saved settings.");
+            fixture.Lookup=(_,_)=>ResolvedAsync();
+            fixture.Now=fixture.Now.AddSeconds(31);
+            await fixture.Engine.ProbeNowAsync();
+            Require(fixture.FactoryCalls==2,"A persistent error caused a rapid loop of adapter writes.");
+            fixture.Now=fixture.Now.AddSeconds(30);
+            await fixture.Engine.ProbeNowAsync();
+            Require(fixture.FactoryCalls==3 && fixture.Session.Managed && fixture.Engine.GetStatus().Error is null,
+                "Windows DNS remained off after successful checks.");
+        });
+        await Check("proxy detection requires distinct local listeners of the same VPN service",directory=>
+        {
+            static ApplicationReconnectTcpConnection Row(int owner,int port) =>
+                new(owner,IPAddress.Loopback,port,IPAddress.Any,0,ApplicationReconnectTcpState.Listen);
+            var first=Row(10,59389);
+            Require(!AdGuardDnsProxy.HasProxyListeners(10,[first,first,Row(11,59390)])
+                && !AdGuardDnsProxy.HasProxyListeners(10,[first,Row(10,59390) with { LocalAddress=IPAddress.Any }])
+                && !AdGuardDnsProxy.HasProxyListeners(10,[first,Row(10,59390) with { State=ApplicationReconnectTcpState.Established }])
+                && AdGuardDnsProxy.HasProxyListeners(10,[first,Row(10,59390),Row(10,59396)]),
+                "A running service, unrelated port or connection was confused with its local DNS listeners.");
+            return Task.CompletedTask;
+        });
+        await Check("AdGuard listeners release DNS once, then the service resumes with fresh successful results",async directory=>
+        {
+            await using var fixture=new Fixture(directory,paused:false);
+            await fixture.StartManagedAsync(startLoop:false);
+            int before=fixture.Checks;
+            fixture.Vpn=true;
+            await fixture.Engine.ProbeNowAsync();
+            var waiting=fixture.Engine.GetStatus();
+            Require(waiting.VpnStandby && waiting.Config.ManagementRequested && !waiting.SystemDnsManaged
+                && fixture.Backend.IsOriginal && !fixture.Session.HasJournal && fixture.LatestRelay.DisposeCalls==1,
+                "VPN handoff did not release the adapter and preserve consent.");
+            int writes=fixture.Backend.Writes;
+            fixture.Now=fixture.Now.AddHours(5);
+            await fixture.Engine.ProbeNowAsync();
+            fixture.Vpn=null;
+            await fixture.Engine.ProbeNowAsync();
+            Require(fixture.FactoryCalls==1 && fixture.Backend.Writes==writes && fixture.Checks==before,
+                "An uncertain or active VPN produced misleading measurements or adapter writes.");
+            fixture.Vpn=false;
+            fixture.Healthy=false;
+            await fixture.Engine.ProbeNowAsync();
+            Require(!fixture.Session.Managed && fixture.FactoryCalls==1,"A pre-VPN success authorized reactivation.");
+            fixture.Healthy=true;
+            await fixture.Engine.ProbeNowAsync();
+            Require(!fixture.Engine.GetStatus().VpnStandby && fixture.Session.Managed && fixture.FactoryCalls==2 && fixture.SystemLookups==1,
+                "A fresh direct and Windows DNS check did not restore management.");
+        });
+        await Check("VPN return tests the previously active channel before a full round and respects pause",async directory=>
+        {
+            await using var fixture=new Fixture(directory,paused:false,preferPrimary:true);
+            await fixture.StartManagedAsync(startLoop:false);
+            fixture.Vpn=true;
+            await fixture.Engine.ProbeNowAsync();
+            int checks=fixture.Checks;
+            await fixture.Engine.SetMonitoringAsync(false);
+            fixture.Vpn=false;
+            await fixture.Engine.ProbeNowAsync();
+            Require(fixture.Checks==checks && fixture.Backend.IsOriginal && fixture.Engine.GetStatus().Config.MonitoringPaused,
+                "A one-off check during pause resumed management.");
+            await fixture.Engine.SetMonitoringAsync(true);
+            await UntilAsync(()=>fixture.Session.Managed && fixture.SystemLookups>0);
+            Require(fixture.Checks==checks+1 && fixture.Engine.GetStatus().ActiveProfileId==fixture.PrimaryId,
+                "Return waited for unrelated channels instead of verifying the previous active channel.");
+        });
+        await Check("explicit enable with VPN present defers writes and respects later adapter changes",async directory=>
+        {
+            await using var fixture=new Fixture(directory,paused:false);
+            fixture.Vpn=true;
+            await fixture.Engine.SetManagementAsync(true);
+            Require(fixture.Engine.GetStatus().VpnStandby && fixture.Backend.Writes==0 && fixture.Checks==0,
+                "Enabling Pilot during VPN affected the adapter.");
+            fixture.Backend.ChangeExternalDns();
+            fixture.Vpn=false;
+            await fixture.Engine.ProbeNowAsync();
+            Require(!fixture.Session.Managed && fixture.Backend.Writes==0,
+                "An external DNS change during the initial standby was overwritten.");
+        });
+        await Check("VPN changes interrupt long automatic rounds and wake a sleeping service",async directory=>
+        {
+            await using var fixture=new Fixture(directory,paused:false);
+            await fixture.StartManagedAsync(startLoop:false);
+            fixture.BlockChecks=true;
+            await fixture.Engine.StartAsync();
+            await fixture.CheckEntered.Task.WaitAsync(TimeSpan.FromSeconds(4));
+            fixture.Vpn=true;
+            await UntilAsync(()=>fixture.Engine.GetStatus().VpnStandby && fixture.Backend.IsOriginal,timeoutSeconds:10);
+            fixture.BlockChecks=false;
+            fixture.Vpn=false;
+            await UntilAsync(()=>fixture.Session.Managed && fixture.SystemLookups>0,timeoutSeconds:10);
+            Require(fixture.FactoryCalls==2 && fixture.Engine.GetStatus().Statistics.Single().TotalChecks>=2,
+                "The scheduled VPN transition required a manual probe.");
+        });
+        await Check("manual disable cancels automatic return even after a VPN toggle",async directory=>
+        {
+            await using var fixture=new Fixture(directory,paused:false);
+            await fixture.StartManagedAsync(startLoop:false);
+            fixture.Vpn=true;
+            await fixture.Engine.ProbeNowAsync();
+            await fixture.Engine.SetManagementAsync(false);
+            fixture.Vpn=false;
+            await fixture.Engine.ProbeNowAsync();
+            Require(!fixture.Engine.GetStatus().Config.ManagementRequested && !fixture.Engine.GetStatus().VpnStandby
+                && fixture.Backend.IsOriginal && fixture.FactoryCalls==1,"Explicit disable was undone.");
+        });
+        await Check("a failed handoff stays pending and an external DNS edit prevents automatic takeover",async directory=>
+        {
+            await using var fixture=new Fixture(directory,paused:false);
+            await fixture.StartManagedAsync(startLoop:false);
+            fixture.Backend.FailRestoration=true;
+            fixture.Vpn=true;
+            await fixture.Engine.ProbeNowAsync();
+            fixture.Vpn=false;
+            await fixture.Engine.ProbeNowAsync();
+            Require(fixture.Engine.GetStatus().DnsRecoveryPending && !fixture.Engine.GetStatus().Config.ManagementRequested
+                && fixture.Session.HasJournal && fixture.FactoryCalls==1,"A pending restoration permitted a new relay.");
+            fixture.Backend.FailRestoration=false;
+            await fixture.Engine.SetManagementAsync(false);
+            await fixture.StartManagedAsync(startLoop:false);
+            fixture.Vpn=true;
+            await fixture.Engine.ProbeNowAsync();
+            int writes=fixture.Backend.Writes;
+            fixture.Backend.ChangeExternalDns();
+            fixture.Vpn=false;
+            await fixture.Engine.ProbeNowAsync();
+            Require(fixture.Backend.Writes==writes && !fixture.Session.Managed && !fixture.Session.HasJournal
+                && fixture.Engine.GetStatus().Error is not null,"External static DNS was overwritten.");
         });
         await Check("pausing during a system lookup cancels recovery without changing DNS",async directory=>
         {
@@ -367,15 +664,21 @@ public static class RelayRecoveryTests
         public string PrimaryId {get;}
         public string? ReserveId {get;}
         public Func<string,CancellationToken,Task<IPAddress[]>> Lookup {get;set;}=(_,_)=>ResolvedAsync();
+        public Action? OnProbe;
+        public string? FailedId;
         public volatile bool BlockChecks;
+        public bool Healthy=true;
+        public bool? Vpn { get; set; }
+        public DateTimeOffset Now=DateTimeOffset.UtcNow;
         public FakeRelay LatestRelay=>_relays.Last();
         public byte[]? SavedJournal;
         private readonly string _directory;
-        public Fixture(string directory,int intervalSeconds=300,bool paused=true,bool preferPrimary=false)
+        public Fixture(string directory,int intervalSeconds=300,bool paused=true,bool preferPrimary=false,bool reload=false)
         {
             _directory=directory;
             Backend=new FakeBackend(Trace);Session=new DnsSessionManager(directory,Backend);
             var config=Config();config.IntervalSeconds=intervalSeconds;config.MonitoringPaused=paused;
+            if(reload) config=AtomicStore.Read<AppConfig>(Path.Combine(directory,"config.json"))!;
             PrimaryId=config.Profiles.Single().Id;
             if(preferPrimary)
             {
@@ -383,7 +686,7 @@ public static class RelayRecoveryTests
                 config.Profiles.Add(reserve);ReserveId=reserve.Id;config.PinnedProfileId=PrimaryId;
             }
             Engine=new MonitorEngine(config,directory,true,CheckAsync,Session,CreateRelay,
-                ()=>{Interlocked.Increment(ref _flushes);Trace.Enqueue("flush");},ResolveSystemDnsAsync);
+                ()=>{Interlocked.Increment(ref _flushes);Trace.Enqueue("flush");},ResolveSystemDnsAsync,()=>Vpn,()=>Now);
         }
         private Task<IPAddress[]> ResolveSystemDnsAsync(string host,CancellationToken token)
         {
@@ -393,15 +696,18 @@ public static class RelayRecoveryTests
         private IMonitorDnsRelay CreateRelay()
         {
             Interlocked.Increment(ref _factoryCalls);
-            var relay=new FakeRelay(Trace,()=>Backend.IsOriginal&&!Session.HasJournal);
+            // A new listener may be disposed without ever writing DNS, e.g.
+            // when the user has edited the adapter while the relay was away.
+            var before=Backend.Snapshot;
+            var relay=new FakeRelay(Trace,()=>Backend.Snapshot==before&&!Session.HasJournal);
             _relays.Add(relay);return relay;
         }
         private async Task<ProbeResult> CheckAsync(ChannelProfile profile,string url,TimeSpan timeout,CancellationToken token)
         {
-            Interlocked.Increment(ref _checks);Trace.Enqueue("probe");
+            Interlocked.Increment(ref _checks);Trace.Enqueue("probe"); OnProbe?.Invoke();
             if(BlockChecks) {CheckEntered.TrySetResult();await Task.Delay(Timeout.Infinite,token);}
             token.ThrowIfCancellationRequested();
-            return new ProbeResult {ProfileId=profile.Id,At=DateTimeOffset.UtcNow,Success=true,DnsMs=1,HttpsMs=2,HttpStatus=200,Stage="http",Detail="fake"};
+            return new ProbeResult {ProfileId=profile.Id,At=DateTimeOffset.UtcNow,Success=Healthy && profile.Id!=FailedId,DnsMs=1,HttpsMs=2,HttpStatus=200,Stage="http",Detail="fake"};
         }
         public async Task StartManagedAsync(bool startLoop=true)
         {
@@ -412,6 +718,7 @@ public static class RelayRecoveryTests
         }
         public async ValueTask DisposeAsync()
         {
+            Backend.RpcRestoreFailures=0;
             Backend.FailRestoration=false;Backend.RestoreGate?.TrySetResult();
             if(Session.Managed&&!Session.HasJournal&&SavedJournal is not null)
                 File.WriteAllBytes(Path.Combine(_directory,"dns-session.json"),SavedJournal);
@@ -453,6 +760,7 @@ public static class RelayRecoveryTests
         private readonly object _sync=new();
         private int _writes,_restoreAttempts;
         public volatile bool FailRestoration;
+        public int RpcRestoreFailures;
         public TaskCompletionSource? RestoreGate;
         public readonly TaskCompletionSource RestoreEntered=new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int Writes=>Volatile.Read(ref _writes);
@@ -464,6 +772,12 @@ public static class RelayRecoveryTests
             _original=new AdapterDnsSnapshot {AdapterId=AdapterId,AdapterName="Fake",Up=true,
                 IPv4=Family(DnsFamily.IPv4,"192.0.2.53","198.51.100.53"),IPv6=Family(DnsFamily.IPv6,"2001:db8::53","2001:db8:1::53")};
             _current=JsonData.Clone(_original);
+        }
+        public string Snapshot {get {lock(_sync) return JsonData.Encode(_current);}}
+        public void SetOrphanLoopback() { lock(_sync) _current.IPv4=Family(DnsFamily.IPv4,"127.0.0.1"); }
+        public void ChangeExternalDns()
+        {
+            lock(_sync) _current.IPv4=Family(DnsFamily.IPv4,"192.0.2.99");
         }
         public Task<AdapterDnsSnapshot> ReadAsync(string adapterId)
         {
@@ -478,6 +792,7 @@ public static class RelayRecoveryTests
             {
                 Interlocked.Increment(ref _restoreAttempts);RestoreEntered.TrySetResult();
                 if(RestoreGate is not null) await RestoreGate.Task;
+                if(RpcRestoreFailures>0 && desired.Family==DnsFamily.IPv6) { RpcRestoreFailures--; throw new System.Net.NetworkInformation.NetworkInformationException(1726); }
                 if(FailRestoration) throw new IOException("Injected restoration failure.");
             }
             lock(_sync)

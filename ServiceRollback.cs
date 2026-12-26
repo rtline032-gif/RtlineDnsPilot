@@ -109,7 +109,8 @@ internal static partial class ServiceInstaller
 {
     internal const int MaximumRuntimeFileBytes=16*1024*1024;
     private const int MaximumRuntimePackageBytes=32*1024*1024,MaximumRollbackSnapshotBytes=48*1024*1024;
-    private const int MaximumStatisticsCopyBytes=32*1024*1024;
+    // A normal 120-sample history across many channels can exceed the runtime package limit.
+    private const int MaximumStatisticsCopyBytes=256*1024*1024;
     private const string RollbackSnapshotFile="service-package.previous.json";
     private sealed record UpgradeRollbackPlan(ServiceRollbackState Current,ServiceRollbackSnapshot Snapshot);
 
@@ -353,6 +354,41 @@ internal static partial class ServiceInstaller
 
     private static bool IsPipeOwner(string ownerSid)=>WindowsIdentity.GetCurrent().User?.Value==ownerSid;
 
+    internal static void CopyStatisticsSnapshot(string source,string destination,Action<string> protectTemporary)
+    {
+        using var input=new FileStream(source,FileMode.Open,FileAccess.Read,FileShare.Read);
+        long length=input.Length;
+        if(length is <=0 or >MaximumStatisticsCopyBytes)
+            throw new InvalidDataException("Размер статистики вне допустимых границ для отката (от 1 байта до 256 МиБ).");
+        string temporary=destination+"."+Guid.NewGuid().ToString("N")+".tmp";
+        try
+        {
+            using var digest=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            using(var output=new FileStream(temporary,FileMode.CreateNew,FileAccess.Write,FileShare.None,81920,FileOptions.WriteThrough))
+            {
+                var buffer=new byte[81920];
+                for(long remaining=length;remaining>0;)
+                {
+                    int count=input.Read(buffer,0,(int)Math.Min(remaining,buffer.Length));
+                    if(count==0) throw new EndOfStreamException("Статистика обрезана при копировании.");
+                    digest.AppendData(buffer,0,count);
+                    output.Write(buffer,0,count);
+                    remaining-=count;
+                }
+                output.Flush(true);
+            }
+            protectTemporary(temporary);
+            using(var check=File.OpenRead(temporary))
+            using(var sha=SHA256.Create())
+                if(check.Length!=length || !sha.ComputeHash(check).AsSpan().SequenceEqual(digest.GetHashAndReset()))
+                    throw new IOException("Не подтверждена копия статистики перед откатом.");
+            // Same-directory rename only after ACL and readback verification. A failed
+            // copy must leave both the old snapshot and the live statistics intact.
+            File.Move(temporary,destination,true);
+        }
+        finally {if(File.Exists(temporary))File.Delete(temporary);}
+    }
+
     private sealed class NativeServiceRollbackPlatform(string ownerSid) : IServiceRollbackPlatform
     {
         public void RevalidateCurrent(ServiceRollbackState expected)=>RevalidateProtectedPackage(expected);
@@ -362,18 +398,16 @@ internal static partial class ServiceInstaller
             VerifyStateDirectory();
             string source=Path.Combine(AppPaths.ServiceData,"statistics.json");
             if(!File.Exists(source)) return;
-            byte[] bytes=ReadProtectedBytes(source,MaximumStatisticsCopyBytes);
+            VerifyNoReparseAncestors(AppPaths.ServiceData);
+            VerifyTrustedObject(source,false);
             string destination=Path.Combine(AppPaths.ServiceData,"statistics.pre-rollback.json");
             if(File.Exists(destination)||Directory.Exists(destination)) VerifyTrustedObject(destination,false);
-            string temporary=destination+"."+Guid.NewGuid().ToString("N")+".tmp";
-            try
+            CopyStatisticsSnapshot(source,destination,temporary=>
             {
-                using(var output=new FileStream(temporary,FileMode.CreateNew,FileAccess.Write,FileShare.None,4096,FileOptions.WriteThrough))
-                {output.Write(bytes);output.Flush(true);}
-                ProtectFileOwner(temporary);File.Move(temporary,destination,true);
-                if(!ReadProtectedBytes(destination,MaximumStatisticsCopyBytes).AsSpan().SequenceEqual(bytes)) throw new IOException("Не подтверждена копия статистики перед откатом.");
-            }
-            finally {if(File.Exists(temporary))File.Delete(temporary);}
+                ProtectFileOwner(temporary);
+                VerifyTrustedObject(temporary,false);
+            });
+            VerifyTrustedObject(destination,false);
         }
         public void WritePackage(IReadOnlyDictionary<string,byte[]> package)
         {

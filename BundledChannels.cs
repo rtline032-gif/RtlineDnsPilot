@@ -5,11 +5,17 @@ public static class BundledChannels
 {
     // Metadata-only corrections do not advance the effective-configuration
     // revision: accepting a new revision intentionally restores missing entries.
-    public const string Revision = "2026-11-20";
-    public const string PreviousRevision = "2026-11-19-r3";
+    public const string Revision = "2026-12-14";
+    public const string PreviousRevision = "2026-11-20";
     private const int OriginalDefaultCount = 3;
     private static readonly ChannelProfile[] RetiredProfiles =
     [
+        new() { Id = "45fb037af650b82daecc92c338090020", Name = "DNS-AI", Mode = DnsMode.Doh,
+            Servers = ["194.87.196.13", "45.151.102.219", "2a00:b700:5::3:62", "2a12:5940:d4ef::219"], DohUrl = "https://dns.dns-ai.ru/dns-query" },
+        new() { Id = "9a4e83485c9945c6ba6a46b914573e2c", Name = "MagicDNS (UDP/TCP, 2026-11)",
+            Servers = ["217.144.190.216", "109.120.187.249"] },
+        new() { Id = "c34d7caffe4e4254b92cab992f296108", Name = "DNS-AI (DoH 194.87.196.13)", Mode = DnsMode.Doh,
+            Servers = ["194.87.196.13"], DohUrl = "https://dns.dns-ai.ru/dns-query" },
         new() { Id = "e3ec8bf744a8fe283a37af3eff01a5a8", Name = "Xbox DNS", Mode = DnsMode.Doh,
             Servers = ["111.88.96.54", "111.88.96.55"], DohUrl = "https://xbox-dns.ru/dns-query" },
         new() { Id = "7d944ef142cedb5394a5d34ca882a0ed", Name = "Xbox DNS (UDP/TCP)", Servers = ["111.88.96.54", "111.88.96.55"] },
@@ -61,9 +67,9 @@ public static class BundledChannels
     {
         if (previousRevision == Revision) return [];
         var all = All();
-        // A newly accepted catalog fills every missing known configuration. This
-        // also repairs lists replaced by imports in releases before 0.1.14.
-        return all;
+        // Fill slots released by the two discontinued presets with the
+        // two confirmed working DoH endpoints first, even on a full list.
+        return all.OrderByDescending(p => p.DohUrl is "https://dns.webshiftvpn.ru/dns-query" or "https://luma.dagami.ru/dns-query");
     }
 
     public static int PendingCount(AppConfig current, string? previousRevision = null)
@@ -100,8 +106,7 @@ public static class BundledChannels
         return result;
     }
 
-    // The first three also appear in AppConfig.Defaults. Put the four new
-    // profiles immediately after them so updates add them before older presets.
+    // The first three profiles also appear in AppConfig.Defaults.
     private const string Catalog = """
 [
   {
@@ -114,7 +119,7 @@ public static class BundledChannels
     ],
     "DnsPort": 53,
     "DohUrl": "https://eu.geohide.ru/dns-query",
-    "Note": "На 24.11.2026 владелец показывает 5.175.161.40 на статусной странице, и этот IP входит в публичный A для eu.geohide.ru. Порт DoH 443. Фиксация IP в документации владельца не подтверждена. https://status.dns.geohide.ru/ru"
+    "Note": "Статус узла подтверждён 14.12.2026. Постоянная привязка адреса к DoH не подтверждена. https://status.dns.geohide.ru/ru"
   },
   {
     "Id": "841faa65861c6e36c6688d2094054558",
@@ -127,22 +132,46 @@ public static class BundledChannels
     ],
     "DnsPort": 53,
     "DohUrl": "https://dns.bezmezhau.com/dns-query",
-    "Note": "Сверено 24.11.2026. Официальный DoH-профиль содержит 143.20.64.55 и 31.58.216.201. Старый IP 181.215.40.49 исключён из инструкции, но ответил в нашей контрольной пробе. Для РФ владелец ссылается на отдельные параметры в Telegram. https://bezmezhau.com/ru/setup"
+    "Note": "Оба IPv4 подтверждены при сверке профиля владельца 14.12.2026. Условия для РФ см. в инструкции https://bezmezhau.com/ru/setup"
   },
   {
-    "Id": "45fb037af650b82daecc92c338090020",
+    "Id": "a80bd9d674f247c7805c3f5b2771f03b",
     "Name": "DNS-AI",
     "Enabled": true,
     "Mode": "Doh",
     "Servers": [
-      "194.87.196.13",
-      "45.151.102.219",
-      "2a00:b700:5::3:62",
-      "2a12:5940:d4ef::219"
+      "45.15.184.29",
+      "46.29.165.153",
+      "2a12:5940:d4ef::2",
+      "2a00:b700:3::1:96"
     ],
     "DnsPort": 53,
     "DohUrl": "https://dns.dns-ai.ru/dns-query",
-    "Note": "Сверено 24.11.2026. Все четыре IP опубликованы для DoH через HTTPS/443. Владелец сообщает о закрытом обычном DNS на порту 53. В момент сверки монитор владельца показывал отказ DoH на обоих прямых узлах. https://dns-ai.ru/status"
+    "Note": "Четыре адреса из инструкции владельца на 14.12.2026. Только DoH. На контрольном подключении прямые адреса не ответили, вариант Cloudflare прошёл проверку. https://dns-ai.ru/"
+  },
+  {
+    "Id": "26df653109734e33a92b22512d725d66",
+    "Name": "WebShift DNS (DoH, 2026-12)",
+    "Enabled": true,
+    "Mode": "Doh",
+    "Servers": [
+      "79.174.90.44"
+    ],
+    "DnsPort": 53,
+    "DohUrl": "https://dns.webshiftvpn.ru/dns-query",
+    "Note": "Основной DoH из профиля https://dns.webshiftvpn.ru/webshift-dns.mobileconfig. Публичные проверки ChatGPT и Suno прошли 3 из 3 на контрольном подключении 14.12.2026."
+  },
+  {
+    "Id": "f903800e49944e50bb8bcf297b95bebe",
+    "Name": "Dagami Luma (DoH)",
+    "Enabled": true,
+    "Mode": "Doh",
+    "Servers": [
+      "91.218.247.249"
+    ],
+    "DnsPort": 53,
+    "DohUrl": "https://luma.dagami.ru/dns-query",
+    "Note": "Резерв Dagami из инструкции https://dagami.ru/windows/. Публичные проверки ChatGPT и Suno прошли 3 из 3 на контрольном подключении 14.12.2026."
   },
   {
     "Id": "25a541fefc094bf2b7b1c9a17c2c10be",
@@ -226,7 +255,7 @@ public static class BundledChannels
     ],
     "DnsPort": 53,
     "DohUrl": "https://dns.zapret.moe/dns-query",
-    "Note": "Сверено 24.11.2026. Владелец пометил статический bootstrap 83.217.211.149 как отключённый 02.11.2026. Текущий DoH без постоянного IP указан в https://dns.zapret.moe/reach.json. Apple-профиль ещё указывает dns.zapret.moe/dns-query без фиксированного IP. Этот исторический профиль выключен."
+    "Note": "Сверено 14.12.2026. Владелец пометил статический bootstrap 83.217.211.149 как отключённый 02.11.2026. Текущий DoH без постоянного IP указан в https://dns.zapret.moe/reach.json. Apple-профиль ещё указывает dns.zapret.moe/dns-query без фиксированного IP. Этот исторический профиль выключен."
   },
   {
     "Id": "632d435d8696d07fef18b1007bfe2fa0",
@@ -238,7 +267,7 @@ public static class BundledChannels
     ],
     "DnsPort": 53,
     "DohUrl": "",
-    "Note": "Исторический профиль. Владелец сообщил о закрытии обычного DNS 53 и DoT 853 с 03.11.2026. Сверено 24.11.2026. Доступен DoH без постоянного IP. https://dns.zapret.moe/"
+    "Note": "Исторический профиль. Владелец сообщил о закрытии обычного DNS 53 и DoT 853 с 03.11.2026. Сверено 14.12.2026. Доступен DoH без постоянного IP. https://dns.zapret.moe/"
   },
   {
     "Id": "49495bf679479b860e0eacd0434becf0",
@@ -276,20 +305,7 @@ public static class BundledChannels
     ],
     "DnsPort": 53,
     "DohUrl": "https://api.magicinfo.art/rpc",
-    "Note": "URL /rpc и эта пара IPv4 есть в опубликованном профиле владельца https://api.magicinfo.art/profile.mobileconfig. 24.11.2026 ответил 109.120.187.249, на 217.144.190.216 был тайм-аут. У нового /invite на двух других адресах штатная проба Pilot получила тайм-аут."
-  },
-  {
-    "Id": "9a4e83485c9945c6ba6a46b914573e2c",
-    "Name": "MagicDNS (UDP/TCP, 2026-11)",
-    "Enabled": true,
-    "Mode": "Udp",
-    "Servers": [
-      "217.144.190.216",
-      "109.120.187.249"
-    ],
-    "DnsPort": 53,
-    "DohUrl": "",
-    "Note": "Историческая пара для обычного DNS. Оба IPv4 дали тайм-аут на 53 в контроле 24.11.2026. Действующий список для обычного DNS не опубликован на странице https://magicdns.ru/. Источник отправляет за параметрами в своего бота."
+    "Note": "Опубликованный профиль https://api.magicinfo.art/profile.mobileconfig. Контрольная проверка 14.12.2026 прошла для Suno. Для ChatGPT произошла ошибка HTTPS."
   },
   {
     "Id": "8952fe808e4144d3bb5b194c54d4b13e",
@@ -302,31 +318,31 @@ public static class BundledChannels
     ],
     "DnsPort": 53,
     "DohUrl": "https://dns.magicdns.ru/dns-query",
-    "Note": "URL и оба IPv4 есть в опубликованном профиле владельца https://dns.magicdns.ru/profile-dns-dnsquery.mobileconfig. 24.11.2026 ответил 109.120.187.249, на 217.144.190.216 был тайм-аут."
+    "Note": "Основной профиль https://magicdns.ru/profile.mobileconfig. Публичные проверки ChatGPT и Suno прошли 3 из 3 на контрольном подключении 14.12.2026."
   },
   {
     "Id": "23f1ed5393af4e66b301cb0c6a8a8af6",
     "Name": "Dagami (DoH, 2026-11)",
-    "Enabled": false,
+    "Enabled": true,
     "Mode": "Doh",
     "Servers": [
       "48.102.213.179"
     ],
     "DnsPort": 53,
     "DohUrl": "https://dns.dagami.ru/dns-query",
-    "Note": "Основной DoH с 48.102.213.179 и опубликованное зеркало ad.dagami.ru на том же IP ответили на контрольный DNS-запрос 24.11.2026. Резервный 31.76.52.235 из этой сети не ответил. https://dagami.ru/"
+    "Note": "Основной профиль Dagami из инструкции https://dagami.ru/windows/. Проверки ChatGPT и Suno прошли 3 из 3 на контрольном подключении 14.12.2026."
   },
   {
     "Id": "9802da98bb614fcabf7c848466bab209",
     "Name": "Dagami (UDP/TCP, 2026-11)",
-    "Enabled": false,
+    "Enabled": true,
     "Mode": "Udp",
     "Servers": [
       "48.102.213.179"
     ],
     "DnsPort": 53,
     "DohUrl": "",
-    "Note": "Основной опубликованный IP 48.102.213.179 ответил по UDP/TCP на 53 в проверке 24.11.2026. https://dagami.ru/"
+    "Note": "Основной адрес обычного DNS указан в https://dagami.ru/windows/. Публичные проверки ChatGPT и Suno прошли 14.12.2026."
   },
   {
     "Id": "558caa6796a14bef89bdd665c3dc580a",
@@ -338,7 +354,7 @@ public static class BundledChannels
     ],
     "DnsPort": 53,
     "DohUrl": "https://dns.dagami.ru/dns-lab/de",
-    "Note": "Экспериментальный URL отсутствует в текущей инструкции владельца. В контрольной пробе 24.11.2026 DNS ответил. Основной опубликованный адрес указан на https://dagami.ru/."
+    "Note": "Экспериментальный путь отсутствует в текущей инструкции. Публичная проверка прошла 14.12.2026. Основной профиль на этом адресе использует /dns-query. https://dagami.ru/windows/"
   },
   {
     "Id": "d77c198cc7904cb2bae9209c0592d35f",
@@ -363,7 +379,7 @@ public static class BundledChannels
     ],
     "DnsPort": 53,
     "DohUrl": "https://dns.zapret.moe/dns-query",
-    "Note": "Сверено 24.11.2026. Статический bootstrap 38.180.241.191 отсутствует в текущих настройках владельца и в контрольной пробе дал тайм-аут. Актуальный DoH без постоянного IP указан в https://dns.zapret.moe/reach.json. Исторический профиль выключен."
+    "Note": "Сверено 14.12.2026. Статический bootstrap 38.180.241.191 больше не опубликован как действующий вход. Провайдер указывает DoH без постоянного IP. https://dns.zapret.moe/reach.json"
   },
   {
     "Id": "3ea710b39128490bb25d231049d06c51",
@@ -375,7 +391,7 @@ public static class BundledChannels
     ],
     "DnsPort": 53,
     "DohUrl": "",
-    "Note": "Исторический профиль. Владелец сообщил о закрытии обычного DNS 53 и DoT 853 с 03.11.2026. Сверено 24.11.2026. Доступен DoH без постоянного IP. https://dns.zapret.moe/"
+    "Note": "Исторический профиль. Владелец сообщил о закрытии обычного DNS 53 и DoT 853 с 03.11.2026. Сверено 14.12.2026. Доступен DoH без постоянного IP. https://dns.zapret.moe/"
   },
   {
     "Id": "babb69fa1dca4eb3ad760d93bfddbfd9",
@@ -388,7 +404,7 @@ public static class BundledChannels
     ],
     "DnsPort": 53,
     "DohUrl": "https://cf.dns-ai.ru/dns-query",
-    "Note": "Публичный запасной DoH владельца. Оба IPv4 сейчас возвращает публичный DNS, оба отвечали в пробах 24.11.2026. Это адреса Cloudflare с коротким TTL, постоянство не обещано. https://dns-ai.ru/"
+    "Note": "Опубликован URL DoH. Адреса Cloudflare могут меняться. Публичные проверки ChatGPT и Suno прошли 3 из 3 на контрольном подключении 14.12.2026. https://dns-ai.ru/"
   },
   {
     "Id": "78cb2baabadc4ca1832557a22c5d1467",
@@ -412,19 +428,19 @@ public static class BundledChannels
     ],
     "DnsPort": 53,
     "DohUrl": "https://d.webshiftvpn.ru/dns-query",
-    "Note": "Пара URL и IPv4 подтверждена опубликованным профилем владельца и контрольным DoH-запросом 24.11.2026. https://dns.webshiftvpn.ru/webshift-dns.mobileconfig"
+    "Note": "Прежняя конфигурация WebShift. Проверки ChatGPT и Suno прошли 3 из 3 на контрольном подключении 14.12.2026. Владелец опубликовал другой основной DoH. https://dns.webshiftvpn.ru/"
   },
   {
     "Id": "3de57da2b8464a05ad051793ab10587c",
     "Name": "KeyOneDay (UDP/TCP)",
-    "Enabled": true,
+    "Enabled": false,
     "Mode": "Udp",
     "Servers": [
       "2.58.127.63"
     ],
     "DnsPort": 53,
     "DohUrl": "",
-    "Note": "Архив владельца указывает 2.58.127.63. 24.11.2026 в этой сети порт 53 дал тайм-аут. Страница сообщает о приостановке публичного SmartDNS и одновременно содержит старые сведения об активности. https://keyoneday.ru/dns.html"
+    "Note": "На странице https://keyoneday.ru/dns.html есть сообщение о приостановке публичного сервиса. Архивный IP не ответил на контрольный DNS-запрос 14.12.2026."
   },
   {
     "Id": "c42458ff77de4651ae700f97d6c508ee",
@@ -437,18 +453,6 @@ public static class BundledChannels
     "DnsPort": 53,
     "DohUrl": "",
     "Note": "Резервный IPv4 для обычного DNS в инструкции владельца. В контрольной пробе 24.11.2026 ответил. https://info.dns.malw.link/setup"
-  },
-  {
-    "Id": "c34d7caffe4e4254b92cab992f296108",
-    "Name": "DNS-AI (DoH 194.87.196.13)",
-    "Enabled": true,
-    "Mode": "Doh",
-    "Servers": [
-      "194.87.196.13"
-    ],
-    "DnsPort": 53,
-    "DohUrl": "https://dns.dns-ai.ru/dns-query",
-    "Note": "Опубликованный прямой DoH DNS-AI на одном IPv4. 24.11.2026 соединение с этого ПК завершилось тайм-аутом, а монитор владельца показывал отказ DoH основного узла. https://dns-ai.ru/status"
   },
   {
     "Id": "e588929cc7f0446a964deba1527599cc",

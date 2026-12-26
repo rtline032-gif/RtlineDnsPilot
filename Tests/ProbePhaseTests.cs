@@ -45,6 +45,18 @@ public static class ProbePhaseTests
                 && trace.Data.HttpStatus is null && trace.Data.HttpVersion == "2.0", "A read reset erased successful TCP/TLS or invented a status.");
             return Task.CompletedTask;
         });
+        await Check("a second connection to the same IP cannot erase a verified TLS handshake", () =>
+        {
+            var trace=new ProbeAttemptTrace(IPAddress.Loopback);
+            trace.TcpStarted(); trace.TcpConnected(); trace.TlsCompleted(HttpVersion.Version11);
+            trace.TcpStarted(); trace.TcpConnected();
+            trace.Failed(new SocketException((int)SocketError.ConnectionReset),socketOnly:true);
+            trace.Failed(new OperationCanceledException());
+            Require(trace.Data.TcpAttempts==2 && trace.Data.Tcp.State=="success" && trace.Data.Tls.State=="success"
+                && trace.Data.Http.State=="timeout" && trace.Data.HttpStatus==null && trace.Data.HttpVersion=="1.1",
+                "A later socket overwrote a completed handshake while awaiting HTTP headers.");
+            return Task.CompletedTask;
+        });
         await Check("late callbacks cannot mutate a completed diagnostic record", () =>
         {
             var trace = new ProbeAttemptTrace(IPAddress.Loopback); trace.TcpStarted(); trace.TcpConnected();

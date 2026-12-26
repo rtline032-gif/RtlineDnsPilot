@@ -30,13 +30,22 @@ internal static class NativeServiceHost
         if(_handle==IntPtr.Zero) return;
         SetState(2,0,120000);
         try { RunWorkerAsync().GetAwaiter().GetResult(); SetState(1,0,0); }
-        catch(Exception ex) { Log(ex.ToString()); SetState(1,1066,0,1); }
+        catch(Exception ex)
+        {
+            DnsAudit.Record("service","failed",ex);
+            Log("Service failure "+ex.GetType().Name+" HResult="+ex.HResult);
+            SetState(1,1066,0,1);
+        }
     }
     private static async Task RunWorkerAsync()
     {
         ServiceInstaller.VerifyStateDirectory();
         var recovery=new DnsSessionManager(AppPaths.ServiceData);
-        if(recovery.HasJournal) await recovery.RestoreAsync();
+        using(DnsAudit.Begin("startup"))
+        {
+            DnsAudit.Record("journal","inspect",reason:recovery.HasJournal?"present":"absent");
+            if(recovery.HasJournal) await recovery.RestoreWithTransientRetryAsync(attempt=>Log($"startup DNS recovery: transient Windows RPC, retry {attempt}/2"));
+        }
         var receipt=AtomicStore.Read<InstallReceipt>(Path.Combine(AppPaths.ServiceData,"install.json"))??throw new InvalidDataException("Нет записи о владельце службы.");
         var config=AtomicStore.Read<AppConfig>(Path.Combine(AppPaths.ServiceData,"config.json"))??throw new InvalidDataException("Нет конфигурации службы.");
         config.Validate();
@@ -50,12 +59,14 @@ internal static class NativeServiceHost
         finally
         {
             linked.Cancel(); SetState(3,0,120000);
-            await engine.StopAsync();
+            // await using disposes the engine and performs exactly one bounded stop.
         }
     }
+    internal const int AcceptedControls=1|4|0x100; // STOP, SHUTDOWN and PRESHUTDOWN
+    internal static bool StopsService(int control)=>control is 1 or 5 or 0x0F;
     private static int Handle(int control,int eventType,IntPtr data,IntPtr context)
     {
-        if(control is 1 or 5) { SetState(3,0,120000); Stop.Cancel(); }
+        if(StopsService(control)) { SetState(3,0,120000); Stop.Cancel(); }
         else if(control==4) { lock(StatusGate) SetServiceStatus(_handle,ref _status); }
         return 0;
     }
@@ -63,20 +74,23 @@ internal static class NativeServiceHost
     {
         lock(StatusGate)
         {
-            _status=new ServiceStatus {Type=0x10,State=state,Accepted=state==4?1|4:0,Win32Exit=win32,ServiceExit=serviceExit,WaitHint=wait,Checkpoint=state is 2 or 3?1:0};
+            _status=new ServiceStatus {Type=0x10,State=state,Accepted=state==4?AcceptedControls:0,Win32Exit=win32,ServiceExit=serviceExit,WaitHint=wait,Checkpoint=state is 2 or 3?1:0};
             if(_handle!=IntPtr.Zero) SetServiceStatus(_handle,ref _status);
         }
     }
-    public static void Log(string message)
+    public static void Log(string message) => TryLog(message);
+
+    internal static bool TryLog(string message)
     {
         try
         {
-            if(!Directory.Exists(AppPaths.ServiceData)) return;
+            if(!Directory.Exists(AppPaths.ServiceData)) return false;
             ServiceInstaller.VerifyStateDirectory();
             var path=Path.Combine(AppPaths.ServiceData,"service.log");
             if(File.Exists(path)&&new FileInfo(path).Length>1024*1024) File.Move(path,path+".previous",true);
             File.AppendAllText(path,DateTimeOffset.Now.ToString("O")+" "+message+Environment.NewLine);
+            return true;
         }
-        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) { }
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) { return false; }
     }
 }

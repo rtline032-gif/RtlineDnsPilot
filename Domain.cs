@@ -60,6 +60,8 @@ public sealed class AppConfig
     public string? ManualProfileId { get; set; }
     public DateTimeOffset? ManualUntil { get; set; }
     public bool ManagementRequested { get; set; }
+    // Service-owned comparison only. Never used as DNS settings or proof of ownership.
+    public string? ManagementDnsKey { get; set; }
     public void Validate()
     {
         if (Version != 1) throw new ArgumentException("Поддерживается формат конфигурации 1.");
@@ -110,9 +112,9 @@ public sealed class AppConfig
     {
         Profiles =
         [
-            new() { Name = "GeoHide EU (DoH)", Mode = DnsMode.Doh, Servers = ["5.175.161.40"], DohUrl = "https://eu.geohide.ru/dns-query", Note = "Европейский узел GeoHide для DNS через HTTPS. https://status.dns.geohide.ru/en" },
-            new() { Name = "Bezmezhau", Mode = DnsMode.Doh, Servers = ["143.20.64.55", "31.58.216.201"], DohUrl = "https://dns.bezmezhau.com/dns-query", Note = "Настройки владельца сверены 24.11.2026. Для РФ владелец ссылается на отдельные параметры в Telegram. https://bezmezhau.com/ru/setup" },
-            new() { Name = "DNS-AI", Mode = DnsMode.Doh, Servers = ["194.87.196.13", "45.151.102.219", "2a00:b700:5::3:62", "2a12:5940:d4ef::219"], DohUrl = "https://dns.dns-ai.ru/dns-query", Note = "Владелец публикует DoH через HTTPS/443 и сообщает о закрытом обычном DNS на порту 53. https://dns-ai.ru/status" }
+            new() { Name = "GeoHide EU (DoH)", Mode = DnsMode.Doh, Servers = ["5.175.161.40"], DohUrl = "https://eu.geohide.ru/dns-query", Note = "Статус узла подтверждён 14.12.2026. Постоянная привязка адреса к DoH не подтверждена. https://status.dns.geohide.ru/ru" },
+            new() { Name = "Bezmezhau", Mode = DnsMode.Doh, Servers = ["143.20.64.55", "31.58.216.201"], DohUrl = "https://dns.bezmezhau.com/dns-query", Note = "Оба IPv4 подтверждены при сверке профиля владельца 14.12.2026. Условия для РФ см. в инструкции https://bezmezhau.com/ru/setup" },
+            new() { Name = "DNS-AI", Mode = DnsMode.Doh, Servers = ["45.15.184.29", "46.29.165.153", "2a12:5940:d4ef::2", "2a00:b700:3::1:96"], DohUrl = "https://dns.dns-ai.ru/dns-query", Note = "Четыре адреса из инструкции владельца на 14.12.2026. Только DoH. На контрольном подключении прямые адреса не ответили, вариант Cloudflare прошёл проверку. https://dns-ai.ru/" }
         ]
     };
 }
@@ -217,6 +219,8 @@ public sealed class AppStatus
     public bool ServiceConnected { get; set; }
     public bool Monitoring { get; set; }
     public bool SystemDnsManaged { get; set; }
+    [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingDefault)]
+    public bool VpnStandby { get; set; }
     public bool DnsRecoveryPending { get; set; }
     public bool AllUnavailable { get; set; }
     public string State { get; set; } = "Наблюдение";
@@ -231,6 +235,8 @@ public sealed class AppStatus
 
 public sealed class RpcRequest
 {
+    [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? OperationId { get; set; }
     public string Command { get; set; } = "status";
     public AppConfig? Config { get; set; }
     public string? ProfileId { get; set; }

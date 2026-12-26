@@ -3,6 +3,9 @@ const LIMITS_ = Object.freeze({ Body: 96 * 1024, Profiles: 32, Attempts: 5, Dail
   Bytes: 256 * 1024, Invites: 200, PublicMinuteRequests: 10, PublicDailyRequests: 200 });
 const CATALOG_MARKER_ = 'rtlineDnsPilotSharedDnsV1';
 const BASE_PROFILES_ = [
+  ["Doh",["45.15.184.29","46.29.165.153","2a12:5940:d4ef::2","2a00:b700:3::1:96"],53,"https://dns.dns-ai.ru/dns-query"],
+  ["Doh",["79.174.90.44"],53,"https://dns.webshiftvpn.ru/dns-query"],
+  ["Doh",["91.218.247.249"],53,"https://luma.dagami.ru/dns-query"],
   ["Doh",["5.175.161.40"],53,"https://eu.geohide.ru/dns-query"],
   ["Doh",["111.88.96.54","111.88.96.55"],53,"https://xbox-dns.ru/dns-query"],
   ["Doh",["181.215.40.49","31.58.216.201"],53,"https://dns.bezmezhau.com/dns-query"],
